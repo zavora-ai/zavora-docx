@@ -1,9 +1,21 @@
 //! Parsing and writing of `.rels` relationship files.
 
+use quick_xml::encoding::Decoder;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::{Reader, Writer, XmlVersion};
 
 use crate::error::{OpcError, Result};
+
+/// The text of an attribute with its character and entity references resolved.
+///
+/// Writing goes through `push_attribute`, which escapes again; keeping the raw
+/// value here would turn `&amp;` into `&amp;amp;` on every round trip.
+pub(crate) fn attr_text(attr: &Attribute<'_>, decoder: Decoder) -> Result<String> {
+    Ok(attr
+        .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)?
+        .into_owned())
+}
 
 /// Well-known OOXML relationship types.
 pub mod rel_types {
@@ -63,6 +75,7 @@ impl Relationships {
     pub fn from_xml(xml: &[u8]) -> Result<Self> {
         let mut reader = Reader::from_reader(xml);
         reader.config_mut().trim_text(true);
+        let decoder = reader.decoder();
 
         let mut items = Vec::new();
         let mut max_id: u32 = 0;
@@ -80,7 +93,7 @@ impl Relationships {
                         let attr = attr?;
                         match attr.key.as_ref() {
                             b"Id" => {
-                                let val = std::str::from_utf8(&attr.value)?.to_string();
+                                let val = attr_text(&attr, decoder)?;
                                 // Extract numeric suffix for next_id tracking
                                 if let Some(num_str) = val.strip_prefix("rId")
                                     && let Ok(n) = num_str.parse::<u32>()
@@ -90,13 +103,13 @@ impl Relationships {
                                 id = Some(val);
                             }
                             b"Type" => {
-                                rel_type = Some(std::str::from_utf8(&attr.value)?.to_string());
+                                rel_type = Some(attr_text(&attr, decoder)?);
                             }
                             b"Target" => {
-                                target = Some(std::str::from_utf8(&attr.value)?.to_string());
+                                target = Some(attr_text(&attr, decoder)?);
                             }
                             b"TargetMode" => {
-                                target_mode = Some(std::str::from_utf8(&attr.value)?.to_string());
+                                target_mode = Some(attr_text(&attr, decoder)?);
                             }
                             _ => {}
                         }
@@ -123,7 +136,7 @@ impl Relationships {
 
         Ok(Relationships {
             items,
-            next_id: max_id + 1,
+            next_id: max_id.saturating_add(1),
         })
     }
 
@@ -192,10 +205,23 @@ impl Relationships {
         self.add(rel_type, target)
     }
 
+    /// The next `rId<n>` no relationship uses yet.
+    ///
+    /// Ids read from a file need not be a plain sequence, and the counter may sit
+    /// at `u32::MAX`, so taken ids are skipped and the counter wraps.
+    fn next_free_id(&mut self) -> String {
+        let mut id = format!("rId{}", self.next_id);
+        while self.items.iter().any(|r| r.id == id) {
+            self.next_id = self.next_id.wrapping_add(1);
+            id = format!("rId{}", self.next_id);
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
     /// Add a new relationship and return its generated ID.
     pub fn add(&mut self, rel_type: &str, target: &str) -> String {
-        let id = format!("rId{}", self.next_id);
-        self.next_id += 1;
+        let id = self.next_free_id();
         self.items.push(Relationship {
             id: id.clone(),
             rel_type: rel_type.to_string(),
@@ -207,8 +233,7 @@ impl Relationships {
 
     /// Add an external relationship (e.g. hyperlink) and return its generated ID.
     pub fn add_external(&mut self, rel_type: &str, target: &str) -> String {
-        let id = format!("rId{}", self.next_id);
-        self.next_id += 1;
+        let id = self.next_free_id();
         self.items.push(Relationship {
             id: id.clone(),
             rel_type: rel_type.to_string(),
@@ -233,7 +258,7 @@ impl Relationships {
         if let Some(num) = id.strip_prefix("rId").and_then(|s| s.parse::<u32>().ok())
             && num >= self.next_id
         {
-            self.next_id = num + 1;
+            self.next_id = num.saturating_add(1);
         }
     }
 }
@@ -265,5 +290,33 @@ mod tests {
 
         let doc = rels.get_by_type(rel_types::DOCUMENT).unwrap();
         assert_eq!(doc.target, "word/document.xml");
+    }
+
+    #[test]
+    fn an_escaped_target_survives_a_round_trip() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/?a=1&amp;b=2" TargetMode="External"/>
+</Relationships>"#;
+        let parsed = Relationships::from_xml(xml).unwrap();
+        assert_eq!(parsed.items[0].target, "https://example.com/?a=1&b=2");
+
+        let reparsed = Relationships::from_xml(&parsed.to_xml().unwrap()).unwrap();
+        assert_eq!(reparsed.items, parsed.items);
+    }
+
+    #[test]
+    fn the_largest_id_does_not_overflow_the_counter() {
+        let xml = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId4294967295" Type="t" Target="a.xml"/>
+</Relationships>"#;
+        let mut rels = Relationships::from_xml(xml).unwrap();
+        let first = rels.add("t", "b.xml");
+        let second = rels.add_external("t", "https://example.com");
+        rels.add_with_id("rId4294967295", "t", "c.xml");
+        let mut ids: Vec<&str> = rels.items.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "ids must stay unique: {first}, {second}");
     }
 }

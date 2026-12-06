@@ -6,6 +6,7 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
 
 use crate::error::{OpcError, Result};
+use crate::relationship::attr_text;
 
 /// A single content type entry — either a Default (by extension) or an Override (by part name).
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +33,7 @@ impl ContentTypes {
     pub fn from_xml(xml: &[u8]) -> Result<Self> {
         let mut reader = Reader::from_reader(xml);
         reader.config_mut().trim_text(true);
+        let decoder = reader.decoder();
 
         let mut defaults = HashMap::new();
         let mut overrides = HashMap::new();
@@ -47,10 +49,10 @@ impl ContentTypes {
                             let attr = attr?;
                             match attr.key.as_ref() {
                                 b"Extension" => {
-                                    ext = Some(std::str::from_utf8(&attr.value)?.to_string());
+                                    ext = Some(attr_text(&attr, decoder)?);
                                 }
                                 b"ContentType" => {
-                                    ct = Some(std::str::from_utf8(&attr.value)?.to_string());
+                                    ct = Some(attr_text(&attr, decoder)?);
                                 }
                                 _ => {}
                             }
@@ -69,10 +71,10 @@ impl ContentTypes {
                             let attr = attr?;
                             match attr.key.as_ref() {
                                 b"PartName" => {
-                                    pn = Some(std::str::from_utf8(&attr.value)?.to_string());
+                                    pn = Some(attr_text(&attr, decoder)?);
                                 }
                                 b"ContentType" => {
-                                    ct = Some(std::str::from_utf8(&attr.value)?.to_string());
+                                    ct = Some(attr_text(&attr, decoder)?);
                                 }
                                 _ => {}
                             }

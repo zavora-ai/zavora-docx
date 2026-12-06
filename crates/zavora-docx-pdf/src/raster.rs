@@ -27,6 +27,22 @@ pub fn render_all_pages(layout: &LayoutResult, dpi: f64) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Most pixels a rendered page may have: 100 megapixels, about 400 MB of RGBA.
+/// A US Letter page at 600 dpi is 34 megapixels; tabloid at 600 dpi is 67.
+pub const MAX_RENDER_PIXELS: u64 = 100_000_000;
+
+/// The pixel size of `page` at `dpi`, or `None` when it is empty, not finite, or
+/// past [`MAX_RENDER_PIXELS`].
+pub fn page_pixel_size(page: &PageFrame, dpi: f64) -> Option<(u32, u32)> {
+    let scale = dpi / 72.0; // points to pixels
+    let width = (page.width * scale).ceil();
+    let height = (page.height * scale).ceil();
+    if !(width >= 1.0 && height >= 1.0 && width * height <= MAX_RENDER_PIXELS as f64) {
+        return None;
+    }
+    Some((width as u32, height as u32))
+}
+
 /// Render a page to a Pixmap.
 fn render_page_to_pixmap(
     page: &PageFrame,
@@ -34,8 +50,7 @@ fn render_page_to_pixmap(
     dpi: f64,
 ) -> Option<Pixmap> {
     let scale = dpi / 72.0; // points to pixels
-    let width = (page.width * scale).ceil() as u32;
-    let height = (page.height * scale).ceil() as u32;
+    let (width, height) = page_pixel_size(page, dpi)?;
 
     let mut pixmap = Pixmap::new(width, height)?;
 
@@ -218,18 +233,25 @@ fn render_image(
     let Some(decoded) = decoded else {
         return;
     };
+    // JPEG is passed through to PDF undecoded and there is no JPEG decoder here,
+    // so its bytes are not pixels; sizing a buffer from its header would let a
+    // forged 65535x65535 header demand 17 GB.
+    if decoded.is_jpeg {
+        return;
+    }
 
     // Create a pixmap from the decoded image data
-    let img_pixmap = if decoded.is_jpeg || decoded.color_space == "DeviceRGB" {
+    let img_pixmap = if decoded.color_space == "DeviceRGB" {
         // Convert RGB to RGBA
         let mut rgba = Vec::with_capacity(decoded.width as usize * decoded.height as usize * 4);
+        let (pixels, _) = decoded.data.as_chunks::<3>();
         if let Some(alpha) = &decoded.alpha {
-            for (rgb, &a) in decoded.data.chunks_exact(3).zip(alpha.iter()) {
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+            for (&[r, g, b], &a) in pixels.iter().zip(alpha.iter()) {
+                rgba.extend_from_slice(&[r, g, b, a]);
             }
         } else {
-            for rgb in decoded.data.chunks_exact(3) {
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            for &[r, g, b] in pixels {
+                rgba.extend_from_slice(&[r, g, b, 255]);
             }
         }
         let size = tiny_skia::IntSize::from_wh(decoded.width, decoded.height);
