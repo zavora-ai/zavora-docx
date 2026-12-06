@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
+use zavora_docx_opc::OpcPackage;
 use zavora_docx_opc::relationship::rel_types;
-use zavora_docx_opc::{OpcPackage, ReadLimits};
 use zavora_docx_oxml::document::{BodyContent, CT_Columns, CT_Document, CT_SectPr};
 use zavora_docx_oxml::drawing::{CT_Anchor, CT_Drawing, CT_Inline};
 use zavora_docx_oxml::header_footer::{CT_HdrFtr, HdrFtrRef, HdrFtrType};
@@ -108,49 +108,16 @@ impl Document {
         }
     }
 
-    /// Open a document from a file path, within the default [`ReadLimits`].
+    /// Open a document from a file path.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::open_with_limits(path, ReadLimits::default())
-    }
-
-    /// Open a document from a file path, within the given limits.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use zavora_docx::{Document, ReadLimits};
-    ///
-    /// let limits = ReadLimits {
-    ///     max_total_size: 64 * 1024 * 1024,
-    ///     ..ReadLimits::default()
-    /// };
-    /// let doc = Document::open_with_limits("upload.docx", limits).unwrap();
-    /// # let _ = doc;
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error::Opc`] carrying `OpcError::LimitExceeded` when the
-    /// package passes `limits`, and the usual errors for unreadable files.
-    pub fn open_with_limits<P: AsRef<Path>>(path: P, limits: ReadLimits) -> Result<Self> {
-        let package = OpcPackage::open_with_limits(path, limits)?;
+        let package = OpcPackage::open(path)?;
         Self::from_package(package)
     }
 
-    /// Open a document from bytes, within the default [`ReadLimits`].
+    /// Open a document from bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes_with_limits(bytes, ReadLimits::default())
-    }
-
-    /// Open a document from bytes, within the given limits.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error::Opc`] carrying `OpcError::LimitExceeded` when the
-    /// package passes `limits`.
-    pub fn from_bytes_with_limits(bytes: &[u8], limits: ReadLimits) -> Result<Self> {
         let cursor = std::io::Cursor::new(bytes);
-        let package = OpcPackage::from_reader_with_limits(cursor, limits)?;
+        let package = OpcPackage::from_reader(cursor)?;
         Self::from_package(package)
     }
 
@@ -722,28 +689,6 @@ impl Document {
         self.document.body.paragraphs().count()
     }
 
-    /// The paragraph at body content `index`, counting paragraphs and tables
-    /// alike, or `None` when the content there is not a paragraph or the index
-    /// is past the end.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use zavora_docx::Document;
-    ///
-    /// let mut doc = Document::new();
-    /// doc.add_table(1, 1);
-    /// doc.add_paragraph("after the table");
-    /// assert!(doc.paragraph_at(0).is_none());
-    /// assert_eq!(doc.paragraph_at(1).unwrap().text(), "after the table");
-    /// ```
-    pub fn paragraph_at(&self, index: usize) -> Option<ParagraphRef<'_>> {
-        match self.document.body.content.get(index)? {
-            BodyContent::Paragraph(p) => Some(ParagraphRef { inner: p }),
-            _ => None,
-        }
-    }
-
     /// Get a mutable reference to a paragraph by index (among paragraphs only).
     pub fn paragraph_mut(&mut self, index: usize) -> Option<Paragraph<'_>> {
         self.document
@@ -781,9 +726,8 @@ impl Document {
         };
         use zavora_docx_oxml::units::Twips;
 
-        // Default column width: divide 9360tw (6.5" printable at 1" margins) evenly.
-        // A zero-column table gets no grid columns rather than a division by zero.
-        let col_width = Twips(9360 / cols.clamp(1, 9360) as i32);
+        // Default column width: divide 9360tw (6.5" printable at 1" margins) evenly
+        let col_width = Twips(9360 / cols as i32);
 
         let grid = CT_TblGrid {
             columns: (0..cols)
@@ -793,7 +737,7 @@ impl Document {
 
         let mut tbl = CT_Tbl::new();
         tbl.properties = Some(CT_TblPr {
-            width: Some(CT_TblWidth::dxa(col_width.0.saturating_mul(cols as i32))),
+            width: Some(CT_TblWidth::dxa(col_width.0 * cols as i32)),
             ..Default::default()
         });
         tbl.grid = Some(grid);
@@ -827,15 +771,13 @@ impl Document {
 
     /// Insert a paragraph at the given body index.
     ///
-    /// Returns a mutable `Paragraph` for further configuration. An index past
-    /// the end appends, as [`Self::insert_toc`] and
-    /// [`Self::add_page_background_at`] do.
+    /// Returns a mutable `Paragraph` for further configuration.
+    /// Panics if `index > content_count()`.
     pub fn insert_paragraph(&mut self, index: usize, text: &str) -> Paragraph<'_> {
         let mut p = CT_P::new();
         if !text.is_empty() {
             p.add_run(text);
         }
-        let index = index.min(self.document.body.content.len());
         self.document.body.insert_paragraph(index, p);
         match &mut self.document.body.content[index] {
             BodyContent::Paragraph(p) => Paragraph { inner: p },
@@ -845,15 +787,15 @@ impl Document {
 
     /// Insert a table at the given body index.
     ///
-    /// Returns a mutable `Table` for further configuration. An index past the
-    /// end appends.
+    /// Returns a mutable `Table` for further configuration.
+    /// Panics if `index > content_count()`.
     pub fn insert_table(&mut self, index: usize, rows: usize, cols: usize) -> Table<'_> {
         use zavora_docx_oxml::table::{
             CT_Row, CT_TblGrid, CT_TblGridCol, CT_TblPr, CT_TblWidth, CT_Tc,
         };
         use zavora_docx_oxml::units::Twips;
 
-        let col_width = Twips(9360 / cols.clamp(1, 9360) as i32);
+        let col_width = Twips(9360 / cols as i32);
         let grid = CT_TblGrid {
             columns: (0..cols)
                 .map(|_| CT_TblGridCol { width: col_width })
@@ -862,7 +804,7 @@ impl Document {
 
         let mut tbl = CT_Tbl::new();
         tbl.properties = Some(CT_TblPr {
-            width: Some(CT_TblWidth::dxa(col_width.0.saturating_mul(cols as i32))),
+            width: Some(CT_TblWidth::dxa(col_width.0 * cols as i32)),
             ..Default::default()
         });
         tbl.grid = Some(grid);
@@ -875,7 +817,6 @@ impl Document {
             tbl.rows.push(row);
         }
 
-        let index = index.min(self.document.body.content.len());
         self.document.body.insert_table(index, tbl);
         match &mut self.document.body.content[index] {
             BodyContent::Table(t) => Table { inner: t },
@@ -888,6 +829,9 @@ impl Document {
         self.document.body.find_paragraph_index(text)
     }
 
+    /// Remove the content at the given body index.
+    ///
+    /// Returns `true` if an element was removed, `false` if the index was out of bounds.
     /// Replace the words of the paragraph at `index` in the body's content, keeping everything
     /// about it that is not words.
     ///
@@ -923,9 +867,6 @@ impl Document {
         true
     }
 
-    /// Remove the content at the given body index.
-    ///
-    /// Returns `true` if an element was removed, `false` if the index was out of bounds.
     pub fn remove_content(&mut self, index: usize) -> bool {
         self.document.body.remove(index).is_some()
     }
@@ -3526,37 +3467,15 @@ impl Document {
     /// # Arguments
     /// * `page_index` - 0-based page index
     /// * `dpi` - Resolution (72 = 1:1, 150 = standard, 300 = high quality)
-    ///
-    /// Returns `Ok(None)` when the document has no page at `page_index`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Other`] when the page at `dpi` would be larger than
-    /// [`zavora_docx_pdf::raster::MAX_RENDER_PIXELS`]; lower the dpi.
     pub fn render_page_to_png(&self, page_index: usize, dpi: f64) -> Result<Option<Vec<u8>>> {
         let input = self.build_layout_input();
         let layout = zavora_docx_layout::layout_document(&input)?;
-        let Some(page) = layout.pages.get(page_index) else {
-            return Ok(None);
-        };
-        if zavora_docx_pdf::raster::page_pixel_size(page, dpi).is_none() {
-            return Err(Error::Other(format!(
-                "page {page_index} ({} x {} pt) cannot be rendered at {dpi} dpi: \
-                 the image would be empty or larger than {} pixels; use a lower dpi",
-                page.width,
-                page.height,
-                zavora_docx_pdf::raster::MAX_RENDER_PIXELS
-            )));
-        }
         Ok(zavora_docx_pdf::render_page_to_png(
             &layout, page_index, dpi,
         ))
     }
 
     /// Render all pages of the document to PNG bytes.
-    ///
-    /// A page that would be larger than
-    /// [`zavora_docx_pdf::raster::MAX_RENDER_PIXELS`] at `dpi` is left out.
     pub fn render_all_pages(&self, dpi: f64) -> Result<Vec<Vec<u8>>> {
         let input = self.build_layout_input();
         let layout = zavora_docx_layout::layout_document(&input)?;

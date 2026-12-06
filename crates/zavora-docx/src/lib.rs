@@ -38,7 +38,6 @@ pub use paragraph::{
 pub use run::{BreakKind, Run, RunRef, UnderlineStyle};
 pub use style::{Style, StyleBuilder};
 pub use table::{Cell, CellRef, Row, RowRef, Table, TableRef, VerticalAlignment};
-pub use zavora_docx_opc::ReadLimits;
 pub use zavora_docx_oxml::bookmark::CT_Bookmark;
 pub use zavora_docx_oxml::chart::{Chart, ChartKind, DataLabels, LabelPosition, Series};
 pub use zavora_docx_oxml::drawing::PicProps;

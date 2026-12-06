@@ -21,56 +21,6 @@ pub struct PackagePart {
     pub data: Vec<u8>,
 }
 
-/// Bounds on what reading a package may allocate.
-///
-/// A ZIP entry declares its own uncompressed size, and a small hostile file can
-/// declare, or simply inflate to, gigabytes. Reading stops with
-/// [`OpcError::LimitExceeded`] as soon as an entry or the package as a whole
-/// passes these bounds, so memory stays proportional to the limits rather than
-/// to what the archive claims.
-///
-/// # Example
-///
-/// ```
-/// use zavora_docx_opc::ReadLimits;
-///
-/// let limits = ReadLimits {
-///     max_total_size: 64 * 1024 * 1024,
-///     ..ReadLimits::default()
-/// };
-/// assert!(limits.max_total_size < ReadLimits::default().max_total_size);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadLimits {
-    /// Most entries the archive may hold.
-    pub max_entries: usize,
-    /// Most bytes a single part may inflate to.
-    pub max_part_size: u64,
-    /// Most bytes all parts together may inflate to.
-    pub max_total_size: u64,
-}
-
-impl ReadLimits {
-    /// No bounds, as before limits existed. Use only for trusted input.
-    pub const UNLIMITED: ReadLimits = ReadLimits {
-        max_entries: usize::MAX,
-        max_part_size: u64::MAX,
-        max_total_size: u64::MAX,
-    };
-}
-
-impl Default for ReadLimits {
-    /// 10 000 entries, 512 MiB per part and 1 GiB in total: far above any
-    /// document Word produces, low enough that a ZIP bomb cannot exhaust memory.
-    fn default() -> Self {
-        ReadLimits {
-            max_entries: 10_000,
-            max_part_size: 512 * 1024 * 1024,
-            max_total_size: 1024 * 1024 * 1024,
-        }
-    }
-}
-
 /// An in-memory representation of an OPC package (ZIP archive).
 #[derive(Debug, Clone)]
 pub struct OpcPackage {
@@ -87,71 +37,26 @@ pub struct OpcPackage {
 }
 
 impl OpcPackage {
-    /// Open an OPC package from a file path, within the default [`ReadLimits`].
+    /// Open an OPC package from a file path.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::open_with_limits(path, ReadLimits::default())
-    }
-
-    /// Open an OPC package from a file path, within the given limits.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OpcError::LimitExceeded`] when the package passes `limits`.
-    pub fn open_with_limits<P: AsRef<Path>>(path: P, limits: ReadLimits) -> Result<Self> {
         let file = std::fs::File::open(path)?;
-        Self::from_reader_with_limits(file, limits)
+        Self::from_reader(file)
     }
 
-    /// Open an OPC package from any reader that implements Read + Seek, within
-    /// the default [`ReadLimits`].
+    /// Open an OPC package from any reader that implements Read + Seek.
     pub fn from_reader<R: Read + Seek>(reader: R) -> Result<Self> {
-        Self::from_reader_with_limits(reader, ReadLimits::default())
-    }
-
-    /// Open an OPC package from any reader that implements Read + Seek, within
-    /// the given limits.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OpcError::LimitExceeded`] when the archive holds more entries,
-    /// or inflates to more bytes, than `limits` allow.
-    pub fn from_reader_with_limits<R: Read + Seek>(reader: R, limits: ReadLimits) -> Result<Self> {
         let mut archive = ZipArchive::new(reader)?;
-        if archive.len() > limits.max_entries {
-            return Err(OpcError::LimitExceeded(format!(
-                "the archive holds {} entries; the limit is {}",
-                archive.len(),
-                limits.max_entries
-            )));
-        }
         let mut raw_parts: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut total: u64 = 0;
 
+        // Read all entries from the ZIP
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             if entry.is_dir() {
                 continue;
             }
-            let name = entry.name()?.into_owned();
-            let budget = limits
-                .max_part_size
-                .min(limits.max_total_size.saturating_sub(total));
-            // The declared size is checked first to fail fast; the read is capped
-            // as well because an entry can inflate past what it declares.
-            if entry.size() > budget {
-                return Err(part_too_large(&name, entry.size(), &limits));
-            }
-            // Reserve no more than 16 MiB up front; a lying header cannot force a
-            // large allocation before any bytes arrive.
-            let mut data = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-            (&mut entry)
-                .take(budget.saturating_add(1))
-                .read_to_end(&mut data)?;
-            let read = data.len() as u64;
-            if read > budget {
-                return Err(part_too_large(&name, read, &limits));
-            }
-            total += read;
+            let name = entry.name().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
             raw_parts.insert(name, data);
         }
 
@@ -186,19 +91,18 @@ impl OpcPackage {
             }
         }
 
-        // Build parts map with leading "/" normalized. The raw map is consumed so
-        // each part's bytes are held once, not twice.
+        // Build parts map with leading "/" normalized
         let mut parts = HashMap::new();
-        for (name, data) in raw_parts {
-            if name == "[Content_Types].xml" || name.ends_with(".rels") {
+        for (name, data) in &raw_parts {
+            if name == "[Content_Types].xml" || name == "_rels/.rels" || name.ends_with(".rels") {
                 continue;
             }
             let normalized = if name.starts_with('/') {
-                name
+                name.clone()
             } else {
                 format!("/{name}")
             };
-            parts.insert(normalized, data);
+            parts.insert(normalized, data.clone());
         }
 
         Ok(OpcPackage {
@@ -272,49 +176,30 @@ impl OpcPackage {
     }
 
     /// Resolve the target URI of a relationship relative to its source part.
-    ///
-    /// `.` and `..` segments are folded, so `../customXml/item1.xml` from
-    /// `/word/document.xml` names `/customXml/item1.xml`; `..` never climbs
-    /// above the package root.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use zavora_docx_opc::OpcPackage;
-    ///
-    /// assert_eq!(
-    ///     OpcPackage::resolve_rel_target("/word/document.xml", "../customXml/item1.xml"),
-    ///     "/customXml/item1.xml"
-    /// );
-    /// ```
     pub fn resolve_rel_target(source_part: &str, rel_target: &str) -> String {
-        let joined = if rel_target.starts_with('/') {
-            rel_target.to_string()
-        } else {
-            let dir = match source_part.rfind('/') {
-                Some(pos) => &source_part[..=pos],
-                None => "/",
-            };
-            format!("{dir}{rel_target}")
-        };
-        let mut segments: Vec<&str> = Vec::new();
-        for segment in joined.split('/') {
-            match segment {
-                "" | "." => {}
-                ".." => {
-                    segments.pop();
-                }
-                other => segments.push(other),
-            }
+        if rel_target.starts_with('/') {
+            return rel_target.to_string();
         }
-        format!("/{}", segments.join("/"))
+        // Get the directory of the source part
+        let dir = if let Some(pos) = source_part.rfind('/') {
+            &source_part[..=pos]
+        } else {
+            "/"
+        };
+        format!("{dir}{rel_target}")
     }
 
     /// Find the main document part URI by looking at package relationships.
     pub fn main_document_part(&self) -> Option<String> {
         self.package_rels
             .get_by_type(rel_types::DOCUMENT)
-            .map(|rel| Self::resolve_rel_target("/", &rel.target))
+            .map(|rel| {
+                if rel.target.starts_with('/') {
+                    rel.target.clone()
+                } else {
+                    format!("/{}", rel.target)
+                }
+            })
     }
 
     /// Create a new, minimal OPC package suitable for a .docx file.
@@ -330,14 +215,6 @@ impl OpcPackage {
             parts: HashMap::new(),
         }
     }
-}
-
-fn part_too_large(name: &str, size: u64, limits: &ReadLimits) -> OpcError {
-    OpcError::LimitExceeded(format!(
-        "part '{name}' inflates to at least {size} bytes, past the limit of {} bytes per part \
-         and {} bytes in total",
-        limits.max_part_size, limits.max_total_size
-    ))
 }
 
 /// Convert a .rels file path to the part name it belongs to.
@@ -420,97 +297,5 @@ mod tests {
             Some(b"<document/>".as_slice())
         );
         assert!(pkg2.main_document_part().is_some());
-    }
-
-    #[test]
-    fn resolve_target_folds_dot_segments() {
-        assert_eq!(
-            OpcPackage::resolve_rel_target("/word/document.xml", "../customXml/item1.xml"),
-            "/customXml/item1.xml"
-        );
-        assert_eq!(
-            OpcPackage::resolve_rel_target("/word/document.xml", "./media/image1.png"),
-            "/word/media/image1.png"
-        );
-        assert_eq!(
-            OpcPackage::resolve_rel_target("/word/document.xml", "../../../../etc/passwd"),
-            "/etc/passwd"
-        );
-        assert_eq!(
-            OpcPackage::resolve_rel_target("/", "word/document.xml"),
-            "/word/document.xml"
-        );
-    }
-
-    #[test]
-    fn main_document_part_accepts_a_dotted_target() {
-        let mut pkg = OpcPackage::new_docx();
-        pkg.package_rels = Relationships::new();
-        pkg.package_rels
-            .add(rel_types::DOCUMENT, "./word/document.xml");
-        assert_eq!(
-            pkg.main_document_part().as_deref(),
-            Some("/word/document.xml")
-        );
-    }
-
-    /// A package whose single part is `size` zero bytes: tiny on disk once deflated.
-    fn package_with_zeros(size: usize) -> Vec<u8> {
-        let mut pkg = OpcPackage::new_docx();
-        pkg.set_part("/word/document.xml", b"<document/>".to_vec());
-        pkg.set_part("/word/media/zeros.bin", vec![0u8; size]);
-        let mut buf = std::io::Cursor::new(Vec::new());
-        pkg.write_to(&mut buf).unwrap();
-        buf.into_inner()
-    }
-
-    #[test]
-    fn a_part_past_the_part_limit_is_refused() {
-        let bytes = package_with_zeros(4 * 1024 * 1024);
-        assert!(
-            bytes.len() < 64 * 1024,
-            "the fixture should be a small bomb"
-        );
-        let limits = ReadLimits {
-            max_part_size: 1024 * 1024,
-            ..ReadLimits::default()
-        };
-        let err =
-            OpcPackage::from_reader_with_limits(std::io::Cursor::new(bytes), limits).unwrap_err();
-        assert!(matches!(err, OpcError::LimitExceeded(_)), "{err}");
-    }
-
-    #[test]
-    fn a_package_past_the_total_limit_is_refused() {
-        let bytes = package_with_zeros(2 * 1024 * 1024);
-        let limits = ReadLimits {
-            max_total_size: 1024 * 1024,
-            ..ReadLimits::default()
-        };
-        let err =
-            OpcPackage::from_reader_with_limits(std::io::Cursor::new(bytes), limits).unwrap_err();
-        assert!(matches!(err, OpcError::LimitExceeded(_)), "{err}");
-    }
-
-    #[test]
-    fn a_package_with_too_many_entries_is_refused() {
-        let bytes = package_with_zeros(16);
-        let limits = ReadLimits {
-            max_entries: 2,
-            ..ReadLimits::default()
-        };
-        let err =
-            OpcPackage::from_reader_with_limits(std::io::Cursor::new(bytes), limits).unwrap_err();
-        assert!(matches!(err, OpcError::LimitExceeded(_)), "{err}");
-    }
-
-    #[test]
-    fn a_package_within_the_limits_reads_whole() {
-        let bytes = package_with_zeros(2 * 1024 * 1024);
-        let pkg = OpcPackage::from_reader(std::io::Cursor::new(bytes)).unwrap();
-        assert_eq!(
-            pkg.get_part("/word/media/zeros.bin").map(<[u8]>::len),
-            Some(2 * 1024 * 1024)
-        );
     }
 }
