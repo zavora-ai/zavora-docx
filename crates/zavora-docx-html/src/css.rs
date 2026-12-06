@@ -21,22 +21,6 @@ a { color: #0563C1; text-decoration: underline; }"#
         .to_string()
 }
 
-/// `value` when it is a six-digit hex colour, so a document cannot smuggle
-/// arbitrary text into a `style` attribute through a colour field.
-pub(crate) fn hex_color(value: &str) -> Option<&str> {
-    (value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
-}
-
-/// A font name with the characters that could end the CSS string or
-/// declaration removed.
-fn css_font_name(font: &str) -> String {
-    font.chars()
-        .filter(|c| {
-            !matches!(c, '\'' | '"' | '\\' | ';' | '{' | '}' | '<' | '>') && !c.is_control()
-        })
-        .collect()
-}
-
 /// Generate inline CSS style string from paragraph properties.
 pub(crate) fn paragraph_style(ppr: Option<&CT_PPr>) -> String {
     let Some(ppr) = ppr else {
@@ -90,8 +74,9 @@ pub(crate) fn paragraph_style(ppr: Option<&CT_PPr>) -> String {
 
     // Background shading
     if let Some(shd) = &ppr.shading
-        && let Some(fill) = shd.fill.as_deref().and_then(hex_color)
-        && !fill.eq_ignore_ascii_case("FFFFFF")
+        && let Some(fill) = &shd.fill
+        && fill != "auto"
+        && fill != "FFFFFF"
     {
         styles.push(format!("background-color:#{fill}"));
     }
@@ -131,7 +116,7 @@ pub(crate) fn run_style(rpr: Option<&CT_RPr>) -> String {
 
     // Font family
     if let Some(font) = &rpr.font_ascii {
-        styles.push(format!("font-family:'{}'", css_font_name(font)));
+        styles.push(format!("font-family:'{font}'"));
     }
 
     // Font size (half-points → pt)
@@ -141,7 +126,8 @@ pub(crate) fn run_style(rpr: Option<&CT_RPr>) -> String {
     }
 
     // Color
-    if let Some(color) = rpr.color.as_deref().and_then(hex_color)
+    if let Some(color) = &rpr.color
+        && color != "auto"
         && color != "000000"
     {
         styles.push(format!("color:#{color}"));
@@ -149,8 +135,9 @@ pub(crate) fn run_style(rpr: Option<&CT_RPr>) -> String {
 
     // Background/highlight via shading
     if let Some(shd) = &rpr.shading
-        && let Some(fill) = shd.fill.as_deref().and_then(hex_color)
-        && !fill.eq_ignore_ascii_case("FFFFFF")
+        && let Some(fill) = &shd.fill
+        && fill != "auto"
+        && fill != "FFFFFF"
     {
         styles.push(format!("background-color:#{fill}"));
     }

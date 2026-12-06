@@ -43,14 +43,14 @@ The core focus is **DOCX**: a high-level, python-docx-inspired API for building 
 
 ```toml
 [dependencies]
-zavora-docx = "0.2"
+zavora-docx = "0.1"
 ```
 
 To include bundled metric-compatible fonts (Carlito, Caladea, Liberation family):
 
 ```toml
 [dependencies]
-zavora-docx-layout = { version = "0.2", features = ["bundled-fonts"] }
+zavora-docx-layout = { version = "0.1", features = ["bundled-fonts"] }
 ```
 
 ## Quick Start
@@ -94,29 +94,6 @@ for table in doc.tables() {
     }
 }
 ```
-
-### Read untrusted files
-
-`Document::open` and `Document::from_bytes` read within `ReadLimits::default()`:
-10 000 ZIP entries, 512 MiB per part and 1 GiB in total. A package past those
-bounds is refused with an error before it can exhaust memory. Tighten them for
-uploads:
-
-```rust
-use zavora_docx::{Document, ReadLimits};
-
-let limits = ReadLimits {
-    max_part_size: 32 * 1024 * 1024,
-    max_total_size: 64 * 1024 * 1024,
-    ..ReadLimits::default()
-};
-let doc = Document::open_with_limits("upload.docx", limits).unwrap();
-```
-
-The reader never expands DTD entities, never fetches external relationships
-(remote templates, linked images), and never writes outside the path you give
-it. Embedded PNGs are decoded only up to their declared size and 100
-megapixels, and a page rendered to PNG is capped at 100 megapixels.
 
 ### Convert to PDF
 

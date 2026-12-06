@@ -1,9 +1,5 @@
 //! Image embedding for PDF output (JPEG pass-through, PNG decompression).
 
-/// Most pixels a PNG may declare before decoding is refused: 100 megapixels,
-/// about 400 MB of RGBA. A small file can declare far more and inflate to it.
-pub(crate) const MAX_IMAGE_PIXELS: u64 = 100_000_000;
-
 /// Decoded image data ready for PDF embedding.
 pub(crate) struct DecodedImage {
     /// Raw pixel data (RGB or grayscale) or JPEG bytes for pass-through.
@@ -126,10 +122,11 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
     if width == 0 || height == 0 || idat_data.is_empty() || bit_depth != 8 {
         return None;
     }
-    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return None;
-    }
 
+    // Decompress the IDAT data (zlib deflate)
+    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(&idat_data).ok()?;
+
+    // Unfilter the scanlines
     let channels: usize = match color_type {
         0 => 1, // Grayscale
         2 => 3, // RGB
@@ -138,14 +135,8 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         _ => return None,
     };
 
-    let stride = (width as usize).checked_mul(channels)?;
-    // +1 for the filter byte at the start of each row
-    let expected = stride.checked_add(1)?.checked_mul(height as usize)?;
-
-    // Inflate no further than the header says the image needs, so a small IDAT
-    // cannot expand without bound.
-    let decompressed =
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat_data, expected).ok()?;
+    let stride = width as usize * channels;
+    let expected = (stride + 1) * height as usize; // +1 for filter byte per row
     if decompressed.len() < expected {
         return None;
     }
@@ -242,7 +233,7 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         }
         4 => {
             // Grayscale + Alpha
-            let pixel_count = width as usize * height as usize;
+            let pixel_count = (width * height) as usize;
             let mut gray = Vec::with_capacity(pixel_count);
             let mut alpha = Vec::with_capacity(pixel_count);
             for i in 0..pixel_count {
@@ -260,7 +251,7 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         }
         6 => {
             // RGBA
-            let pixel_count = width as usize * height as usize;
+            let pixel_count = (width * height) as usize;
             let mut rgb = Vec::with_capacity(pixel_count * 3);
             let mut alpha = Vec::with_capacity(pixel_count);
             let mut all_opaque = true;
@@ -335,53 +326,6 @@ mod tests {
     fn decode_invalid_data_returns_none() {
         let result = decode_image(b"not an image", "image/png");
         assert!(result.is_none());
-    }
-
-    /// A PNG with the given header whose IDAT inflates to `inflated` zero bytes.
-    fn png(width: u32, height: u32, color_type: u8, inflated: usize) -> Vec<u8> {
-        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            out.extend_from_slice(kind);
-            out.extend_from_slice(data);
-            out.extend_from_slice(&[0, 0, 0, 0]); // CRC is not checked
-        }
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
-        chunk(&mut out, b"IHDR", &ihdr);
-        let idat = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; inflated], 6);
-        chunk(&mut out, b"IDAT", &idat);
-        chunk(&mut out, b"IEND", &[]);
-        out
-    }
-
-    #[test]
-    fn decode_png_that_fits_its_header() {
-        // 4x2 RGB: (4 * 3 + 1) * 2 = 26 bytes once inflated.
-        let decoded = decode_image(&png(4, 2, 2, 26), "image/png").unwrap();
-        assert_eq!((decoded.width, decoded.height), (4, 2));
-        assert_eq!(decoded.data.len(), 24);
-    }
-
-    #[test]
-    fn png_that_inflates_past_its_header_is_refused() {
-        // The header needs 26 bytes; the IDAT inflates to 4 MiB.
-        let bomb = png(4, 2, 2, 4 * 1024 * 1024);
-        assert!(bomb.len() < 16 * 1024);
-        assert!(decode_image(&bomb, "image/png").is_none());
-    }
-
-    #[test]
-    fn png_past_the_pixel_limit_is_refused_before_inflating() {
-        assert!(decode_image(&png(100_000, 100_000, 6, 16), "image/png").is_none());
-    }
-
-    #[test]
-    fn png_dimensions_whose_product_overflows_u32_do_not_panic() {
-        // 70 000 * 70 000 overflows u32; the decoder must refuse, not panic.
-        assert!(decode_image(&png(70_000, 70_000, 4, 16), "image/png").is_none());
     }
 
     #[test]

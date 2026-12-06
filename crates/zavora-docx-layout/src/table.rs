@@ -170,12 +170,9 @@ pub fn layout_table(
                 .filter(|f| f.as_str() != "auto")
                 .map(|f| crate::output::Color::from_hex(f));
 
-            // Calculate cell width from spanned columns. Only columns that exist
-            // are visited, so a hostile gridSpan of u32::MAX costs nothing.
-            let cell_width: f64 = col_widths
-                .iter()
-                .skip(col_index)
-                .take(grid_span as usize)
+            // Calculate cell width from spanned columns
+            let cell_width: f64 = (col_index..col_index + grid_span as usize)
+                .filter_map(|i| col_widths.get(i))
                 .sum();
 
             let content_width = (cell_width - cell_margin_left - cell_margin_right).max(0.0);
@@ -209,7 +206,7 @@ pub fn layout_table(
                 v_align,
             });
 
-            col_index = col_index.saturating_add(grid_span as usize);
+            col_index += grid_span as usize;
         }
 
         // Row height is max of all cell heights and any specified height
@@ -244,9 +241,6 @@ pub fn layout_table(
     })
 }
 
-/// Most columns inferred for a table that declares no grid.
-const MAX_INFERRED_COLUMNS: usize = 1000;
-
 /// Compute column widths from CT_TblGrid, scaling to available width if needed.
 fn compute_column_widths(
     grid: Option<&CT_TblGrid>,
@@ -270,9 +264,7 @@ fn compute_column_widths(
             }
         }
         _ => {
-            // No grid defined — infer column count from the first row. Word allows
-            // 63 columns; the count is capped so a forged gridSpan cannot demand
-            // billions of them.
+            // No grid defined — infer column count from the first row
             let num_cols = tbl
                 .rows
                 .first()
@@ -282,10 +274,10 @@ fn compute_column_widths(
                         .map(|c| {
                             c.properties.as_ref().and_then(|p| p.grid_span).unwrap_or(1) as usize
                         })
-                        .fold(0usize, usize::saturating_add)
+                        .sum::<usize>()
                 })
                 .unwrap_or(1)
-                .clamp(1, MAX_INFERRED_COLUMNS);
+                .max(1);
             vec![available_width / num_cols as f64; num_cols]
         }
     }
