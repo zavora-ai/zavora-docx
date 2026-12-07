@@ -173,6 +173,8 @@ pub fn break_into_lines(
 
     let mut lines: Vec<LayoutLine> = Vec::new();
     let mut current_items: Vec<LineItem> = Vec::new();
+    // Positions in `current_items` of real tabs (breaks also become zero-width tab items).
+    let mut current_tabs: Vec<usize> = Vec::new();
     let mut current_width: f64 = 0.0;
     let mut current_ascent: f64 = 0.0;
     let mut current_descent: f64 = 0.0;
@@ -208,9 +210,17 @@ pub fn break_into_lines(
                     } else {
                         subsequent_line_indent(params)
                     };
+                    let width = settle_tabs(
+                        &mut current_items,
+                        &current_tabs,
+                        indent,
+                        &params.tab_stops,
+                        fm,
+                    );
+                    current_tabs.clear();
                     lines.push(LayoutLine {
                         items: std::mem::take(&mut current_items),
-                        width: current_width,
+                        width,
                         ascent: current_ascent,
                         descent: current_descent,
                         height: compute_line_height(current_ascent, current_descent, params),
@@ -226,9 +236,13 @@ pub fn break_into_lines(
                 }
 
                 // Add segment items to current line
+                let indent = if is_first_line {
+                    first_line_indent(params)
+                } else {
+                    subsequent_line_indent(params)
+                };
                 for item in seg_items {
-                    let (w, a, d) = item_metrics(item);
-                    current_width += w;
+                    let (_, a, d) = item_metrics(item);
                     if a > current_ascent {
                         current_ascent = a;
                     }
@@ -239,13 +253,19 @@ pub fn break_into_lines(
                     if let InlineItem::Text(seg) | InlineItem::Marker(seg) = item {
                         font_ctx = Some((seg.font_id, seg.font_size));
                     }
-                    current_items.push(inline_to_line_item(
+                    // Tab stops are measured from the margin, not from the indent.
+                    let line_item = inline_to_line_item(
                         item,
-                        current_width,
+                        indent + current_width,
                         &params.tab_stops,
                         fm,
                         font_ctx,
-                    ));
+                    );
+                    current_width += line_item.width();
+                    if matches!(item, InlineItem::Tab) {
+                        current_tabs.push(current_items.len());
+                    }
+                    current_items.push(line_item);
                 }
             }
             BreakableSegment::ForcedBreak(break_type) => {
@@ -254,9 +274,17 @@ pub fn break_into_lines(
                 } else {
                     subsequent_line_indent(params)
                 };
+                let width = settle_tabs(
+                    &mut current_items,
+                    &current_tabs,
+                    indent,
+                    &params.tab_stops,
+                    fm,
+                );
+                current_tabs.clear();
                 lines.push(LayoutLine {
                     items: std::mem::take(&mut current_items),
-                    width: current_width,
+                    width,
                     ascent: current_ascent,
                     descent: current_descent,
                     height: compute_line_height(current_ascent, current_descent, params),
@@ -279,9 +307,16 @@ pub fn break_into_lines(
     } else {
         subsequent_line_indent(params)
     };
+    let width = settle_tabs(
+        &mut current_items,
+        &current_tabs,
+        indent,
+        &params.tab_stops,
+        fm,
+    );
     lines.push(LayoutLine {
         items: current_items,
-        width: current_width,
+        width,
         ascent: current_ascent,
         descent: current_descent,
         height: compute_line_height(current_ascent, current_descent, params),
@@ -530,7 +565,7 @@ fn inline_to_line_item(
         InlineItem::Text(seg) => LineItem::Text(seg.clone()),
         InlineItem::Marker(seg) => LineItem::Marker(seg.clone()),
         InlineItem::Tab => {
-            let (tab_width, leader_char) = resolve_tab_width(current_x, tab_stops);
+            let (tab_width, leader_char) = resolve_tab_width(current_x, None, tab_stops);
             let leader = leader_char.and_then(|ch| shape_leader(fm, font_ctx, ch, tab_width));
             LineItem::Tab {
                 width: tab_width,
@@ -625,18 +660,64 @@ fn shape_leader(
     })
 }
 
-/// Resolve tab stop width and leader character based on current x position and defined stops.
-fn resolve_tab_width(current_x: f64, tab_stops: &[CT_TabStop]) -> (f64, Option<char>) {
+/// Sets the width of each tab in a finished line from the stop it reaches. Stops are measured
+/// from the margin, as Word measures them, and a right or centre stop aligns the text after it,
+/// up to the next tab, at the stop. Returns the line's content width.
+fn settle_tabs(
+    items: &mut [LineItem],
+    tabs: &[usize],
+    indent: f64,
+    tab_stops: &[CT_TabStop],
+    fm: &FontManager,
+) -> f64 {
+    let mut x = indent;
+    for i in 0..items.len() {
+        if tabs.contains(&i) {
+            let following: f64 = items[i + 1..]
+                .iter()
+                .enumerate()
+                .take_while(|(j, _)| !tabs.contains(&(i + 1 + j)))
+                .map(|(_, item)| item.width())
+                .sum();
+            let (width, leader_char) = resolve_tab_width(x, Some(following), tab_stops);
+            let font = items[..i]
+                .iter()
+                .rev()
+                .chain(&items[i + 1..])
+                .find_map(|item| match item {
+                    LineItem::Text(seg) | LineItem::Marker(seg) => {
+                        Some((seg.font_id, seg.font_size))
+                    }
+                    _ => None,
+                });
+            let leader = leader_char.and_then(|ch| shape_leader(fm, font, ch, width));
+            items[i] = LineItem::Tab { width, leader };
+        }
+        x += items[i].width();
+    }
+    x - indent
+}
+
+/// Resolve tab stop width and leader character based on the position from the margin and the
+/// defined stops. `following` is the width of the text after the tab up to the next one; while
+/// it is unknown (`None`) a right or centre tab takes no width.
+fn resolve_tab_width(
+    current_x: f64,
+    following: Option<f64>,
+    tab_stops: &[CT_TabStop],
+) -> (f64, Option<char>) {
     use zavora_docx_oxml::shared::ST_TabLeader;
 
     // Find the next tab stop after the current position
     for stop in tab_stops {
         let stop_pos = stop.pos.to_pt();
         if stop_pos > current_x {
-            let width = match stop.val {
-                ST_TabJc::Left => stop_pos - current_x,
-                ST_TabJc::Center => (stop_pos - current_x).max(0.0),
-                ST_TabJc::Right => (stop_pos - current_x).max(0.0),
+            let width = match (stop.val, following) {
+                (ST_TabJc::Right, Some(following)) => (stop_pos - current_x - following).max(0.0),
+                (ST_TabJc::Center, Some(following)) => {
+                    (stop_pos - current_x - following / 2.0).max(0.0)
+                }
+                (ST_TabJc::Right | ST_TabJc::Center, None) => 0.0,
                 _ => stop_pos - current_x,
             };
             let leader = stop.leader.and_then(|l| match l {
@@ -828,14 +909,14 @@ mod tests {
     #[test]
     fn tab_stop_resolution() {
         let stops = vec![CT_TabStop::new(ST_TabJc::Left, Twips::from_pt(72.0))];
-        let (w, leader) = resolve_tab_width(36.0, &stops);
+        let (w, leader) = resolve_tab_width(36.0, None, &stops);
         assert!((w - 36.0).abs() < 0.01);
         assert!(leader.is_none());
     }
 
     #[test]
     fn default_tab_stops() {
-        let (w, _) = resolve_tab_width(10.0, &[]);
+        let (w, _) = resolve_tab_width(10.0, None, &[]);
         assert!((w - 26.0).abs() < 0.01); // next stop at 36pt
     }
 
@@ -847,8 +928,37 @@ mod tests {
             pos: Twips::from_pt(400.0),
             leader: Some(ST_TabLeader::Dot),
         }];
-        let (w, leader) = resolve_tab_width(100.0, &stops);
+        let (w, leader) = resolve_tab_width(100.0, Some(0.0), &stops);
         assert!((w - 300.0).abs() < 0.01);
         assert_eq!(leader, Some('.'));
+        // The text after a right tab ends at the stop; until its width is known, the tab is empty.
+        assert!((resolve_tab_width(100.0, Some(20.0), &stops).0 - 280.0).abs() < 0.01);
+        assert_eq!(resolve_tab_width(100.0, None, &stops).0, 0.0);
+    }
+
+    /// Table of contents page numbers did not line up: tab stops were measured from the indent
+    /// and a right tab started the page number at the stop instead of ending it there.
+    #[test]
+    fn right_tabs_end_the_following_text_at_a_stop_measured_from_the_margin() {
+        let fm = FontManager::new();
+        let stops = vec![CT_TabStop::new(ST_TabJc::Right, Twips::from_pt(400.0))];
+        for indent in [0.0, 36.0] {
+            let params = LineBreakParams {
+                ind_left: indent,
+                tab_stops: stops.clone(),
+                ..Default::default()
+            };
+            let items = vec![
+                InlineItem::Text(make_text_segment("Heading", 60.0)),
+                InlineItem::Tab,
+                InlineItem::Text(make_text_segment("12", 10.0)),
+            ];
+            let lines = break_into_lines(&items, &params, &fm).unwrap();
+            assert_eq!(lines.len(), 1);
+            let line = &lines[0];
+            let end = line.indent_left + line.items.iter().map(LineItem::width).sum::<f64>();
+            assert!((end - 400.0).abs() < 0.01, "indent {indent}: ends at {end}");
+            assert!((line.width - (400.0 - indent)).abs() < 0.01);
+        }
     }
 }

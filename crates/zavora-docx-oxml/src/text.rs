@@ -62,6 +62,11 @@ pub enum RunContent {
     EndnoteRef {
         id: i32,
     },
+    /// A run child this model does not interpret — a field character (`w:fldChar`), field
+    /// instruction (`w:instrText`), comment or footnote mark, symbol, non-breaking hyphen,
+    /// alternate content — kept as raw XML in its place among the run's children, so a document
+    /// read and saved again keeps it where it was.
+    Raw(Vec<u8>),
 }
 
 /// Types of breaks.
@@ -105,6 +110,7 @@ impl CT_R {
                 RunContent::Drawing(_) => {} // Drawings have no text content
                 RunContent::Field { .. } => {} // Fields have no static text
                 RunContent::FootnoteRef { .. } | RunContent::EndnoteRef { .. } => {}
+                RunContent::Raw(_) => {}
             }
         }
         result
@@ -113,7 +119,7 @@ impl CT_R {
     pub fn from_xml(reader: &mut Reader<&[u8]>) -> Result<Self> {
         let mut properties = None;
         let mut content = Vec::new();
-        let mut extra_xml = Vec::new();
+        let extra_xml = Vec::new();
         let mut buf = Vec::new();
 
         loop {
@@ -131,10 +137,15 @@ impl CT_R {
                                 })
                                 .unwrap_or(false)
                         });
+                        // `read_text` returns the escaped source; the model holds the text itself.
                         let text = reader
                             .read_text(name)
                             .ok()
-                            .and_then(|text| text.decode().ok().map(|text| text.into_owned()))
+                            .and_then(|text| {
+                                text.decode()
+                                    .ok()
+                                    .map(|text| crate::xml_compat::unescape_lenient(&text))
+                            })
                             .unwrap_or_default();
                         content.push(RunContent::Text(CT_Text {
                             text,
@@ -143,8 +154,7 @@ impl CT_R {
                     } else if matches_local_name(name.as_ref(), b"drawing") {
                         content.push(RunContent::Drawing(CT_Drawing::from_xml(reader)?));
                     } else {
-                        // Capture unknown child elements as raw XML
-                        extra_xml.push(capture_element(reader, e)?);
+                        content.push(RunContent::Raw(capture_element(reader, e)?));
                     }
                 }
                 Ok(Event::Empty(ref e)) => {
@@ -181,6 +191,12 @@ impl CT_R {
                             .and_then(|a| std::str::from_utf8(&a.value).ok()?.parse::<i32>().ok())
                             .unwrap_or(0);
                         content.push(RunContent::EndnoteRef { id });
+                    } else if !matches_local_name(name.as_ref(), b"rPr")
+                        && !matches_local_name(name.as_ref(), b"t")
+                    {
+                        // fldChar, commentReference, footnoteRef, sym, noBreakHyphen and the
+                        // like: dropping them breaks fields and loses comment anchors.
+                        content.push(RunContent::Raw(capture_empty_element(e)?));
                     }
                 }
                 Ok(Event::End(ref e)) if matches_local_name(e.name().as_ref(), b"r") => {
@@ -253,6 +269,7 @@ impl CT_R {
                     e.push_attribute(("w:id", buf.format(*id)));
                     writer.write_event(Event::Empty(e))?;
                 }
+                RunContent::Raw(raw) => writer.get_mut().write_all(raw)?,
             }
         }
 
@@ -378,13 +395,9 @@ impl CT_P {
                         for attr in e.attributes().flatten() {
                             let key = attr.key.as_ref();
                             if matches_local_name(key, b"id") {
-                                rel_id = Some(
-                                    std::str::from_utf8(&attr.value).unwrap_or("").to_string(),
-                                );
+                                rel_id = Some(crate::xml_compat::attr_text(&attr.value));
                             } else if matches_local_name(key, b"anchor") {
-                                anchor = Some(
-                                    std::str::from_utf8(&attr.value).unwrap_or("").to_string(),
-                                );
+                                anchor = Some(crate::xml_compat::attr_text(&attr.value));
                             }
                         }
 
@@ -398,8 +411,13 @@ impl CT_P {
                                     if matches_local_name(iname.as_ref(), b"r") {
                                         runs.push(CT_R::from_xml(reader)?);
                                     } else {
-                                        reader.read_to_end_into(iname, &mut Vec::new())?;
+                                        // Bookmarks, comment ranges, fields and revisions inside
+                                        // a hyperlink are kept beside its runs.
+                                        extra_xml.push((runs.len(), capture_element(reader, ie)?));
                                     }
+                                }
+                                Ok(Event::Empty(ref ie)) => {
+                                    extra_xml.push((runs.len(), capture_empty_element(ie)?));
                                 }
                                 Ok(Event::End(ref ie))
                                     if matches_local_name(ie.name().as_ref(), b"hyperlink") =>
@@ -427,7 +445,7 @@ impl CT_P {
                         let mut instr = String::new();
                         for attr in e.attributes().flatten() {
                             if matches_local_name(attr.key.as_ref(), b"instr") {
-                                instr = std::str::from_utf8(&attr.value).unwrap_or("").to_string();
+                                instr = crate::xml_compat::attr_text(&attr.value);
                             }
                         }
 
@@ -496,18 +514,20 @@ impl CT_P {
 
         let mut current_hyperlink: Option<usize> = None;
         for (run_idx, run) in self.runs.iter().enumerate() {
+            let in_hl = hyperlink_runs.get(&run_idx).copied();
+
+            // Close the hyperlink before what follows it, so markers placed after its last run
+            // (a comment range start, a bookmark) are not written inside it.
+            if current_hyperlink.is_some() && current_hyperlink != in_hl {
+                writer.write_event(Event::End(BytesEnd::new("w:hyperlink")))?;
+                current_hyperlink = None;
+            }
+
             // Write any extras that should appear before this run
             if let Some(extras) = extras_by_pos.get(&run_idx) {
                 for raw in extras {
                     writer.get_mut().write_all(raw)?;
                 }
-            }
-            let in_hl = hyperlink_runs.get(&run_idx).copied();
-
-            // Close hyperlink if we left it
-            if current_hyperlink.is_some() && current_hyperlink != in_hl {
-                writer.write_event(Event::End(BytesEnd::new("w:hyperlink")))?;
-                current_hyperlink = None;
             }
 
             // Open hyperlink if entering one

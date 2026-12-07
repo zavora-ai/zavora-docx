@@ -395,7 +395,8 @@ fn emit_run(
             RunContent::LastRenderedPageBreak => out.push_str("<hr class=\"page-break rendered\">"),
             RunContent::Field { .. }
             | RunContent::FootnoteRef { .. }
-            | RunContent::EndnoteRef { .. } => {}
+            | RunContent::EndnoteRef { .. }
+            | RunContent::Raw(_) => {}
         }
     }
 

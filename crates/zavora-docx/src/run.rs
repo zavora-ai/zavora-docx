@@ -268,7 +268,9 @@ impl<'a> Run<'a> {
         let dist_emu = (offset_pt * 12700.0) as i64;
         let xml = format!(
             r#"<w14:shadow w14:blurRad="{}" w14:dist="{}" w14:dir="2700000" w14:sx="100000" w14:sy="100000" w14:algn="tl" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w14:srgbClr w14:val="{}"><w14:alpha w14:val="60000"/></w14:srgbClr></w14:shadow>"#,
-            blur_emu, dist_emu, color
+            blur_emu,
+            dist_emu,
+            zavora_docx_oxml::raw_xml::escape_xml(color)
         );
         self.ensure_rpr()
             .extra_xml
@@ -282,7 +284,8 @@ impl<'a> Run<'a> {
         let rad_emu = (radius_pt * 12700.0) as i64;
         let xml = format!(
             r#"<w14:glow w14:rad="{}" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w14:srgbClr w14:val="{}"><w14:alpha w14:val="60000"/></w14:srgbClr></w14:glow>"#,
-            rad_emu, color
+            rad_emu,
+            zavora_docx_oxml::raw_xml::escape_xml(color)
         );
         self.ensure_rpr()
             .extra_xml
@@ -296,7 +299,8 @@ impl<'a> Run<'a> {
         let width_emu = (width_pt * 12700.0) as i64;
         let xml = format!(
             r#"<w14:textOutline w14:w="{}" w14:cap="flat" w14:cmpd="sng" w14:algn="ctr" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w14:solidFill><w14:srgbClr w14:val="{}"/></w14:solidFill><w14:prstDash w14:val="solid"/></w14:textOutline>"#,
-            width_emu, color
+            width_emu,
+            zavora_docx_oxml::raw_xml::escape_xml(color)
         );
         self.ensure_rpr()
             .extra_xml
