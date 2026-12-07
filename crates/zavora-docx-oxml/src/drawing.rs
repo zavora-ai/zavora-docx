@@ -126,6 +126,9 @@ pub struct PicProps {
     pub shadow: Option<String>,
     /// Accessibility title (docPr@title), distinct from description.
     pub title: Option<String>,
+    /// Alternative text (docPr@descr): what Word shows as the picture's alt text and what a
+    /// screen reader reads out.
+    pub description: Option<String>,
 }
 
 /// `CT_Anchor` — An anchored (floating) drawing element.
@@ -229,11 +232,10 @@ impl CT_Anchor {
                         for attr in e.attributes() {
                             let attr = attr?;
                             let key = attr.key.as_ref();
-                            let val = std::str::from_utf8(&attr.value)?;
                             if key == b"descr" {
-                                description = Some(val.to_string());
+                                description = Some(crate::xml_compat::attr_text(&attr.value));
                             } else if key == b"name" {
-                                name = Some(val.to_string());
+                                name = Some(crate::xml_compat::attr_text(&attr.value));
                             }
                         }
                     } else if matches_local_name(ename.as_ref(), b"blip") {
@@ -336,11 +338,10 @@ impl CT_Anchor {
                         for attr in e.attributes() {
                             let attr = attr?;
                             let key = attr.key.as_ref();
-                            let val = std::str::from_utf8(&attr.value)?;
                             if key == b"descr" {
-                                description = Some(val.to_string());
+                                description = Some(crate::xml_compat::attr_text(&attr.value));
                             } else if key == b"name" {
-                                name = Some(val.to_string());
+                                name = Some(crate::xml_compat::attr_text(&attr.value));
                             }
                         }
                         reader.read_to_end_into(ename, &mut Vec::new())?;
@@ -517,11 +518,10 @@ impl CT_Inline {
                         for attr in e.attributes() {
                             let attr = attr?;
                             let key = attr.key.as_ref();
-                            let val = std::str::from_utf8(&attr.value)?;
                             if key == b"descr" {
-                                description = Some(val.to_string());
+                                description = Some(crate::xml_compat::attr_text(&attr.value));
                             } else if key == b"name" {
-                                name = Some(val.to_string());
+                                name = Some(crate::xml_compat::attr_text(&attr.value));
                             }
                         }
                     } else if matches_local_name(ename.as_ref(), b"blip") {
@@ -551,11 +551,10 @@ impl CT_Inline {
                         for attr in e.attributes() {
                             let attr = attr?;
                             let key = attr.key.as_ref();
-                            let val = std::str::from_utf8(&attr.value)?;
                             if key == b"descr" {
-                                description = Some(val.to_string());
+                                description = Some(crate::xml_compat::attr_text(&attr.value));
                             } else if key == b"name" {
-                                name = Some(val.to_string());
+                                name = Some(crate::xml_compat::attr_text(&attr.value));
                             }
                         }
                         reader.read_to_end_into(ename, &mut Vec::new())?;

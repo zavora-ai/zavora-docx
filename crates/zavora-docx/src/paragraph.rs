@@ -3,10 +3,11 @@
 use zavora_docx_oxml::borders::{CT_BorderEdge, CT_PBdr, CT_TabStop, CT_Tabs};
 use zavora_docx_oxml::document::CT_SectPr;
 use zavora_docx_oxml::properties::{CT_PPr, CT_Shd};
+use zavora_docx_oxml::raw_xml::escape_xml;
 use zavora_docx_oxml::shared::{
     ST_Border, ST_Jc, ST_PageOrientation, ST_SectionType, ST_TabJc, ST_TabLeader,
 };
-use zavora_docx_oxml::text::{CT_P, CT_R};
+use zavora_docx_oxml::text::{CT_P, CT_R, CT_Text, RunContent};
 use zavora_docx_oxml::units::Twips;
 
 use crate::Length;
@@ -139,7 +140,8 @@ impl<'a> Paragraph<'a> {
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:t xml:space="preserve">{}</w:t></w:r>"#,
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:fldChar w:fldCharType="end"/></w:r>"#,
             ),
-            instruction, result
+            escape_xml(instruction),
+            escape_xml(result)
         );
         self.inner
             .extra_xml
@@ -205,13 +207,20 @@ impl<'a> Paragraph<'a> {
         self.inner.extra_xml.push((pos, bm.end_xml()));
     }
 
-    /// Insert a cross-reference (`REF` field) to a bookmark by name, showing
-    /// the referenced text and updating on field refresh.
+    /// Insert a cross-reference (`REF` field) to a bookmark by name. It shows the bookmark's
+    /// name until Word updates the field; [`Document::cross_reference`](crate::Document::cross_reference)
+    /// shows the bookmarked text instead.
     pub fn cross_reference(&mut self, name: &str) {
+        self.cross_reference_showing(name, name);
+    }
+
+    /// Insert a cross-reference (`REF` field) to a bookmark by name, with `shown` as the text a
+    /// reader sees until Word updates the field.
+    pub fn cross_reference_showing(&mut self, name: &str, shown: &str) {
         let bm = zavora_docx_oxml::bookmark::CT_Bookmark::new(0, name);
         self.inner
             .extra_xml
-            .push((self.inner.runs.len(), bm.cross_reference_xml()));
+            .push((self.inner.runs.len(), bm.cross_reference_xml_showing(shown)));
     }
 
     /// Mark the start of a comment range. Place before the commented text runs.
@@ -244,6 +253,93 @@ impl<'a> Paragraph<'a> {
             .push((self.inner.runs.len(), ref_xml.into_bytes()));
     }
 
+    /// Mark the first occurrence of `text` in this paragraph as the range comment `id` applies
+    /// to, and place the comment's reference after it. Runs are split at the range's edges and
+    /// keep their formatting; the paragraph's text does not change.
+    ///
+    /// Returns `false`, changing nothing, when `text` is empty or does not occur in the
+    /// paragraph's runs.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use zavora_docx::Document;
+    ///
+    /// let mut doc = Document::new();
+    /// doc.add_comment(1, "Ana", "Check this");
+    /// doc.add_paragraph("Body paragraph with Body text inside.");
+    /// let mut para = doc.paragraph_mut(0).unwrap();
+    /// assert!(para.comment_text(1, "Body text"));
+    /// assert_eq!(para.text(), "Body paragraph with Body text inside.");
+    /// assert!(!para.comment_text(1, "not there"));
+    /// ```
+    pub fn comment_text(&mut self, id: u32, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let full: Vec<char> = self.inner.text().chars().collect();
+        let needle: Vec<char> = text.chars().collect();
+        let Some(start) = full
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+        else {
+            return false;
+        };
+        let end = start + needle.len();
+        // Split at the end first so the start offset still names the same place.
+        let after = self.split_at_char(end);
+        let runs = self.inner.runs.len();
+        let first = self.split_at_char(start);
+        // A split at the start adds a run before the end.
+        let last = after + (self.inner.runs.len() - runs);
+        let start_xml = format!(
+            r#"<w:commentRangeStart w:id="{id}" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#
+        );
+        self.inner.extra_xml.push((first, start_xml.into_bytes()));
+        let end_xml = format!(
+            r#"<w:commentRangeEnd w:id="{id}" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#
+        );
+        let ref_xml = format!(
+            r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="{id}"/></w:r>"#
+        );
+        self.inner.extra_xml.push((last, end_xml.into_bytes()));
+        self.inner.extra_xml.push((last, ref_xml.into_bytes()));
+        true
+    }
+
+    /// The index of the first run whose text starts at character `offset`, splitting the run
+    /// that spans it when needed. Markers and hyperlinks after the split move with their runs.
+    fn split_at_char(&mut self, offset: usize) -> usize {
+        let mut seen = 0;
+        for index in 0..self.inner.runs.len() {
+            let len = run_chars(&self.inner.runs[index]);
+            if offset == seen {
+                return index;
+            }
+            if offset < seen + len {
+                let (left, right) = split_run(&self.inner.runs[index], offset - seen);
+                self.inner.runs[index] = left;
+                self.inner.runs.insert(index + 1, right);
+                for (pos, _) in &mut self.inner.extra_xml {
+                    if *pos > index {
+                        *pos += 1;
+                    }
+                }
+                for span in &mut self.inner.hyperlinks {
+                    if span.run_start > index {
+                        span.run_start += 1;
+                    }
+                    if span.run_end > index {
+                        span.run_end += 1;
+                    }
+                }
+                return index + 1;
+            }
+            seen += len;
+        }
+        self.inner.runs.len()
+    }
+
     /// Insert only a comment reference run (no range) — used to anchor a reply
     /// comment at its parent's location so Word displays it in the thread.
     pub fn comment_reference(&mut self, id: u32) {
@@ -261,8 +357,8 @@ impl<'a> Paragraph<'a> {
         let xml = format!(
             r#"<w:ins w:id="{}" w:author="{}" w:date="2026-01-01T00:00:00Z" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>{}</w:t></w:r></w:ins>"#,
             self.inner.runs.len() + 100,
-            author,
-            text
+            escape_xml(author),
+            escape_xml(text)
         );
         self.inner
             .extra_xml
@@ -274,8 +370,8 @@ impl<'a> Paragraph<'a> {
         let xml = format!(
             r#"<w:del w:id="{}" w:author="{}" w:date="2026-01-01T00:00:00Z" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><w:rPr><w:strike/><w:color w:val="FF0000"/></w:rPr><w:delText>{}</w:delText></w:r></w:del>"#,
             self.inner.runs.len() + 200,
-            author,
-            text
+            escape_xml(author),
+            escape_xml(text)
         );
         self.inner
             .extra_xml
@@ -295,7 +391,9 @@ impl<'a> Paragraph<'a> {
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:t>{}</w:t></w:r>"#,
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:fldChar w:fldCharType="end"/></w:r>"#,
             ),
-            name, default_value, default_value
+            escape_xml(name),
+            escape_xml(default_value),
+            escape_xml(default_value)
         );
         self.inner
             .extra_xml
@@ -315,7 +413,8 @@ impl<'a> Paragraph<'a> {
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:fldChar w:fldCharType="separate"/></w:r>"#,
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:fldChar w:fldCharType="end"/></w:r>"#,
             ),
-            name, check_val
+            escape_xml(name),
+            check_val
         );
         self.inner
             .extra_xml
@@ -326,7 +425,7 @@ impl<'a> Paragraph<'a> {
     pub fn add_dropdown(&mut self, name: &str, options: &[&str], selected: usize) {
         let mut entries = String::new();
         for opt in options {
-            entries.push_str(&format!(r#"<w:listEntry w:val="{}"/>"#, opt));
+            entries.push_str(&format!(r#"<w:listEntry w:val="{}"/>"#, escape_xml(opt)));
         }
         let xml = format!(
             concat!(
@@ -338,7 +437,9 @@ impl<'a> Paragraph<'a> {
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:fldChar w:fldCharType="separate"/></w:r>"#,
                 r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:fldChar w:fldCharType="end"/></w:r>"#,
             ),
-            name, selected, entries
+            escape_xml(name),
+            selected,
+            entries
         );
         self.inner
             .extra_xml
@@ -660,4 +761,63 @@ impl<'a> ParagraphRef<'a> {
             .and_then(|ppr| ppr.shading.as_ref())
             .and_then(|shd| shd.fill.as_deref())
     }
+}
+
+/// How many characters of [`CT_R::text`] a run holds.
+fn run_chars(run: &CT_R) -> usize {
+    run.content
+        .iter()
+        .map(|item| match item {
+            RunContent::Text(t) => t.text.chars().count(),
+            RunContent::Tab | RunContent::Break(_) => 1,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Split `run` into two runs with its formatting, the first holding `offset` characters.
+fn split_run(run: &CT_R, offset: usize) -> (CT_R, CT_R) {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut seen = 0;
+    for item in &run.content {
+        let len = match item {
+            RunContent::Text(t) => t.text.chars().count(),
+            RunContent::Tab | RunContent::Break(_) => 1,
+            _ => 0,
+        };
+        if seen + len <= offset {
+            left.push(item.clone());
+        } else if seen >= offset {
+            right.push(item.clone());
+        } else if let RunContent::Text(t) = item {
+            let cut = t
+                .text
+                .char_indices()
+                .nth(offset - seen)
+                .map_or(t.text.len(), |(i, _)| i);
+            let (a, b) = t.text.split_at(cut);
+            left.push(RunContent::Text(CT_Text {
+                text: a.to_string(),
+                preserve_space: t.preserve_space || a.ends_with(' ') || a.starts_with(' '),
+            }));
+            right.push(RunContent::Text(CT_Text {
+                text: b.to_string(),
+                preserve_space: t.preserve_space || b.starts_with(' ') || b.ends_with(' '),
+            }));
+        }
+        seen += len;
+    }
+    (
+        CT_R {
+            properties: run.properties.clone(),
+            content: left,
+            extra_xml: Vec::new(),
+        },
+        CT_R {
+            properties: run.properties.clone(),
+            content: right,
+            extra_xml: run.extra_xml.clone(),
+        },
+    )
 }

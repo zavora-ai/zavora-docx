@@ -23,4 +23,5 @@ regex = "1"
 serde_json = { workspace = true }
 
 [dev-dependencies]
+quick-xml = { workspace = true }
 zip = { workspace = true }

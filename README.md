@@ -21,11 +21,12 @@ The core focus is **DOCX**: a high-level, python-docx-inspired API for building 
 - **Headers & footers** with first-page support and per-section overrides
 - **Styles** — paragraph and character styles, theme color resolution
 - **Lists** with automatic numbering ID management
-- **Math, charts, shapes, content controls, footnotes, bookmarks** and other rich OOXML constructs
+- **Math, charts, shapes, content controls, footnotes, bookmarks** and other rich OOXML constructs; a chart carries its data as an embedded workbook, so Word's "Edit Data" opens it
 - **Font embedding, glossary/building blocks, custom XML** parts
 - **Template engine** with placeholder replacement (plain text and regex)
-- **TOC generation** with internal hyperlinks and dot-leader tabs
-- **Document merging** with style deduplication and numbering remapping
+- **TOC generation** with internal hyperlinks, dot-leader tabs, and entries and page numbers filled in from the layout
+- **Document merging** with style deduplication and numbering remapping; the merged body brings its pictures, charts, embedded objects, hyperlinks, comments, footnotes and endnotes under new ids, and bookmarks whose names clash are renamed with their references
+- **Word compatibility** — new documents open in Word 2013+ mode, not Compatibility Mode, and a file Word wrote keeps its namespaces, fields and comments when it is opened and saved
 
 ## Output Formats
 
@@ -168,6 +169,23 @@ let part2 = Document::open("part2.docx").unwrap();
 doc.append_with_break(&part2, SectionBreak::NextPage);
 doc.save("combined.docx").unwrap();
 ```
+
+The appended body keeps its pictures, charts, links, comments and notes. Its
+headers, footers and last section settings are not copied.
+
+## Limitations
+
+| Area | Limitation |
+|---|---|
+| PDF and PNG rendering | Charts, equations, shapes, text boxes and content controls are written to the .docx but not drawn; comments are not drawn. Endnotes are drawn at the foot of the page that refers to them, and an endnote numbered like a footnote on the same page shows the footnote's text |
+| Fields | `PAGE` and `NUMPAGES` in headers and footers set with `set_header_with_fields` / `set_footer_with_fields`, the table of contents and its `PAGEREF`s are filled in from the layout. Other fields (`DATE`, `REF`, form fields) keep the result they were written with until Word updates them |
+| Content held as raw XML | Equations, charts, shapes, text boxes and content controls added to a document are body XML until it is saved: `paragraphs()`, `to_plain_text()` and the accessibility audit count them only after a save and reopen |
+| Table of contents | `insert_toc` writes the entries once; `update_toc_page_numbers` (also run on save) refreshes their page numbers, not their headings |
+| Merging | Headers, footers and the other document's last section settings are not copied; a comment from the other document's file keeps its text but not its formatting |
+| Images | `image_dimensions` reads PNG, JPEG, GIF and BMP; for TIFF only the format is known |
+| Opened files | An opened document keeps its own compatibility setting |
+| Drop caps | `to_plain_text` puts a drop-capped first letter on its own line |
+| Tracked changes | `Paragraph::add_tracked_insert` and `add_tracked_delete` number a change from its paragraph's run count and date it 2026-01-01, so changes in two paragraphs can share an id; Word opens such files without complaint |
 
 ## CLI
 

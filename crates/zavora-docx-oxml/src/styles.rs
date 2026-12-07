@@ -302,6 +302,9 @@ pub struct CT_Styles {
     pub styles: Vec<CT_Style>,
     /// Unknown top-level children preserved for round-trip (latentStyles, …).
     pub extra_xml: Option<Vec<Vec<u8>>>,
+    /// Namespace declarations from the root of an opened part, replayed on save so the
+    /// prefixes used by markup kept verbatim stay declared.
+    pub extra_namespaces: Vec<(String, String)>,
 }
 
 #[allow(non_snake_case)]
@@ -311,6 +314,7 @@ impl CT_Styles {
             doc_defaults: None,
             styles: Vec::new(),
             extra_xml: None,
+            extra_namespaces: Vec::new(),
         }
     }
 
@@ -322,6 +326,7 @@ impl CT_Styles {
         let mut doc_defaults = None;
         let mut styles = Vec::new();
         let mut extra_xml: Option<Vec<Vec<u8>>> = None;
+        let mut extra_namespaces = Vec::new();
         let mut buf = Vec::new();
 
         loop {
@@ -333,7 +338,8 @@ impl CT_Styles {
                     } else if matches_local_name(name.as_ref(), b"style") {
                         styles.push(CT_Style::from_xml(&mut reader, e)?);
                     } else if matches_local_name(name.as_ref(), b"styles") {
-                        // Root element, continue
+                        extra_namespaces =
+                            crate::raw_xml::root_namespaces(e, &[b"xmlns:w", b"xmlns:r"]);
                     } else {
                         extra_xml
                             .get_or_insert_with(Vec::new)
@@ -359,6 +365,7 @@ impl CT_Styles {
             doc_defaults,
             styles,
             extra_xml,
+            extra_namespaces,
         })
     }
 
@@ -378,6 +385,9 @@ impl CT_Styles {
             "xmlns:r",
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
         ));
+        for (key, value) in &self.extra_namespaces {
+            styles_start.push_attribute((key.as_str(), value.as_str()));
+        }
         writer.write_event(Event::Start(styles_start))?;
 
         if let Some(ref defaults) = self.doc_defaults {
@@ -695,6 +705,7 @@ impl CT_Styles {
                 caption,
             ],
             extra_xml: None,
+            extra_namespaces: Vec::new(),
         }
     }
 }

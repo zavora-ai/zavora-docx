@@ -23,6 +23,7 @@
 
 mod document;
 mod error;
+mod image;
 mod length;
 pub mod paragraph;
 pub mod run;
@@ -31,6 +32,7 @@ pub mod table;
 
 pub use document::{AccessibilityIssue, Document, ImageInfo, IssueSeverity, LinkInfo, OutlineNode};
 pub use error::{Error, Result};
+pub use image::{ImageFormat, image_dimensions};
 pub use length::Length;
 pub use paragraph::{
     Alignment, BorderStyle, Paragraph, ParagraphRef, SectionBreak, TabAlignment, TabLeader,

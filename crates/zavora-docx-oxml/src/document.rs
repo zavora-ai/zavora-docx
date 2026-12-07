@@ -621,6 +621,32 @@ impl CT_Body {
         Ok(CT_Body { content, sect_pr })
     }
 
+    /// Serializes body content as the children of a `w:body`, without the element itself.
+    pub fn content_to_xml(content: &[BodyContent]) -> Result<Vec<u8>> {
+        let mut writer = Writer::new(Vec::new());
+        for item in content {
+            match item {
+                BodyContent::Paragraph(p) => p.to_xml(&mut writer)?,
+                BodyContent::Table(t) => t.to_xml(&mut writer)?,
+                BodyContent::RawXml(raw) => std::io::Write::write_all(writer.get_mut(), raw)?,
+            }
+        }
+        Ok(writer.into_inner())
+    }
+
+    /// Parses the children of a `w:body`, as [`content_to_xml`](Self::content_to_xml) writes
+    /// them, back into body content.
+    pub fn content_from_xml(xml: &[u8]) -> Result<Vec<BodyContent>> {
+        let mut wrapped = b"<w:body>".to_vec();
+        wrapped.extend_from_slice(xml);
+        wrapped.extend_from_slice(b"</w:body>");
+        let mut reader = Reader::from_reader(wrapped.as_slice());
+        reader.config_mut().trim_text(true);
+        // The opening w:body; CT_Body::from_xml reads what follows it.
+        reader.read_event_into(&mut Vec::new())?;
+        Ok(CT_Body::from_xml(&mut reader)?.content)
+    }
+
     pub fn to_xml<W: std::io::Write>(&self, writer: &mut Writer<W>) -> Result<()> {
         writer.write_event(Event::Start(BytesStart::new("w:body")))?;
 

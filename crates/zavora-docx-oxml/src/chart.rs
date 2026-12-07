@@ -100,8 +100,80 @@ impl Chart {
         }
     }
 
-    /// Build the full `word/charts/chartN.xml` part content.
+    /// Build the full `word/charts/chartN.xml` part content, without a data workbook.
+    ///
+    /// Word draws such a chart from its cached values but cannot edit its data, and macOS
+    /// Quick Look stops responding on it; prefer
+    /// [`to_part_bytes_with_data`](Self::to_part_bytes_with_data).
     pub fn to_part_bytes(&self) -> Result<Vec<u8>> {
+        self.part_bytes(None)
+    }
+
+    /// Build the chart part linked, through the chart part's relationship `workbook_rel_id`,
+    /// to an embedded workbook holding [`sheet_xml`](Self::sheet_xml) as `Sheet1`. Word opens
+    /// that workbook for "Edit Data".
+    pub fn to_part_bytes_with_data(&self, workbook_rel_id: &str) -> Result<Vec<u8>> {
+        self.part_bytes(Some(workbook_rel_id))
+    }
+
+    /// The worksheet XML (`xl/worksheets/sheet1.xml`) holding this chart's data as Word lays it
+    /// out: categories down column A from row 2, then one column per series from B, each headed
+    /// by the series name in row 1.
+    pub fn sheet_xml(&self) -> Vec<u8> {
+        let rows = self
+            .series
+            .iter()
+            .map(|s| s.values.len())
+            .chain([self.categories.len()])
+            .max()
+            .unwrap_or(0);
+        let text = |cell: &str, text: &str| {
+            format!(
+                r#"<c r="{cell}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#,
+                crate::raw_xml::escape_xml(text)
+            )
+        };
+        let mut xml = String::from(concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<sheetData><row r="1">"#
+        ));
+        for (i, s) in self.series.iter().enumerate() {
+            xml.push_str(&text(&format!("{}1", column(i + 1)), &s.name));
+        }
+        xml.push_str("</row>");
+        let xs = self.scatter_xs();
+        for row in 0..rows {
+            let r = row + 2;
+            xml.push_str(&format!(r#"<row r="{r}">"#));
+            if self.kind == ChartKind::Scatter {
+                if let Some(x) = xs.get(row).filter(|x| x.is_finite()) {
+                    xml.push_str(&format!(r#"<c r="A{r}"><v>{x}</v></c>"#));
+                }
+            } else if let Some(category) = self.categories.get(row) {
+                xml.push_str(&text(&format!("A{r}"), category));
+            }
+            for (i, s) in self.series.iter().enumerate() {
+                if let Some(v) = s.values.get(row).filter(|v| v.is_finite()) {
+                    xml.push_str(&format!(r#"<c r="{}{r}"><v>{v}</v></c>"#, column(i + 1)));
+                }
+            }
+            xml.push_str("</row>");
+        }
+        xml.push_str("</sheetData></worksheet>");
+        xml.into_bytes()
+    }
+
+    /// The x values of a scatter chart: `categories` parsed as numbers, 1..n where one is not.
+    fn scatter_xs(&self) -> Vec<f64> {
+        self.categories
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.parse().unwrap_or((i + 1) as f64))
+            .collect()
+    }
+
+    fn part_bytes(&self, workbook_rel_id: Option<&str>) -> Result<Vec<u8>> {
         let mut w = Writer::new(Vec::new());
         let mut space = BytesStart::new("c:chartSpace");
         space.push_attribute(("xmlns:c", C_NS));
@@ -147,6 +219,13 @@ impl Chart {
         bool_el(&mut w, "c:plotVisOnly", true)?;
 
         w.write_event(Event::End(BytesEnd::new("c:chart")))?;
+        if let Some(id) = workbook_rel_id {
+            let mut data = BytesStart::new("c:externalData");
+            data.push_attribute(("r:id", id));
+            w.write_event(Event::Start(data))?;
+            bool_el(&mut w, "c:autoUpdate", false)?;
+            w.write_event(Event::End(BytesEnd::new("c:externalData")))?;
+        }
         w.write_event(Event::End(BytesEnd::new("c:chartSpace")))?;
         Ok(w.into_inner())
     }
@@ -184,7 +263,7 @@ impl Chart {
             // series name
             w.write_event(Event::Start(BytesStart::new("c:tx")))?;
             w.write_event(Event::Start(BytesStart::new("c:strRef")))?;
-            str_el(w, "c:f", &format!("Sheet1!$B${}", idx + 1))?;
+            text_el(w, "c:f", &format!("Sheet1!${}$1", column(idx + 1)))?;
             w.write_event(Event::Start(BytesStart::new("c:strCache")))?;
             idx_el(w, "c:ptCount", 1)?;
             pt_str(w, 0, &s.name)?;
@@ -195,7 +274,7 @@ impl Chart {
             // categories
             w.write_event(Event::Start(BytesStart::new("c:cat")))?;
             w.write_event(Event::Start(BytesStart::new("c:strRef")))?;
-            str_el(w, "c:f", "Sheet1!$A$1")?;
+            text_el(w, "c:f", &cell_range(0, self.categories.len()))?;
             w.write_event(Event::Start(BytesStart::new("c:strCache")))?;
             idx_el(w, "c:ptCount", self.categories.len())?;
             for (i, c) in self.categories.iter().enumerate() {
@@ -208,9 +287,9 @@ impl Chart {
             // values
             w.write_event(Event::Start(BytesStart::new("c:val")))?;
             w.write_event(Event::Start(BytesStart::new("c:numRef")))?;
-            str_el(w, "c:f", &format!("Sheet1!$B${}", idx + 1))?;
+            text_el(w, "c:f", &cell_range(idx + 1, s.values.len()))?;
             w.write_event(Event::Start(BytesStart::new("c:numCache")))?;
-            str_el(w, "c:formatCode", "General")?;
+            text_el(w, "c:formatCode", "General")?;
             idx_el(w, "c:ptCount", s.values.len())?;
             for (i, v) in s.values.iter().enumerate() {
                 pt_num(w, i, *v)?;
@@ -277,12 +356,7 @@ impl Chart {
     fn write_scatter<W: std::io::Write>(&self, w: &mut Writer<W>) -> Result<()> {
         w.write_event(Event::Start(BytesStart::new("c:scatterChart")))?;
         str_el(w, "c:scatterStyle", "lineMarker")?;
-        let xs: Vec<f64> = self
-            .categories
-            .iter()
-            .enumerate()
-            .map(|(i, c)| c.parse().unwrap_or((i + 1) as f64))
-            .collect();
+        let xs = self.scatter_xs();
         for (idx, s) in self.series.iter().enumerate() {
             w.write_event(Event::Start(BytesStart::new("c:ser")))?;
             idx_el(w, "c:idx", idx)?;
@@ -290,7 +364,7 @@ impl Chart {
             // series name
             w.write_event(Event::Start(BytesStart::new("c:tx")))?;
             w.write_event(Event::Start(BytesStart::new("c:strRef")))?;
-            str_el(w, "c:f", &format!("Sheet1!$B${}", idx + 1))?;
+            text_el(w, "c:f", &format!("Sheet1!${}$1", column(idx + 1)))?;
             w.write_event(Event::Start(BytesStart::new("c:strCache")))?;
             idx_el(w, "c:ptCount", 1)?;
             pt_str(w, 0, &s.name)?;
@@ -299,11 +373,11 @@ impl Chart {
             w.write_event(Event::End(BytesEnd::new("c:tx")))?;
             // xVal
             w.write_event(Event::Start(BytesStart::new("c:xVal")))?;
-            self.write_num_ref(w, "Sheet1!$A$1", &xs)?;
+            self.write_num_ref(w, &cell_range(0, xs.len()), &xs)?;
             w.write_event(Event::End(BytesEnd::new("c:xVal")))?;
             // yVal
             w.write_event(Event::Start(BytesStart::new("c:yVal")))?;
-            self.write_num_ref(w, &format!("Sheet1!$B${}", idx + 1), &s.values)?;
+            self.write_num_ref(w, &cell_range(idx + 1, s.values.len()), &s.values)?;
             w.write_event(Event::End(BytesEnd::new("c:yVal")))?;
             w.write_event(Event::End(BytesEnd::new("c:ser")))?;
         }
@@ -320,9 +394,9 @@ impl Chart {
         vals: &[f64],
     ) -> Result<()> {
         w.write_event(Event::Start(BytesStart::new("c:numRef")))?;
-        str_el(w, "c:f", f)?;
+        text_el(w, "c:f", f)?;
         w.write_event(Event::Start(BytesStart::new("c:numCache")))?;
-        str_el(w, "c:formatCode", "General")?;
+        text_el(w, "c:formatCode", "General")?;
         idx_el(w, "c:ptCount", vals.len())?;
         for (i, v) in vals.iter().enumerate() {
             pt_num(w, i, *v)?;
@@ -422,6 +496,32 @@ fn str_el<W: std::io::Write>(w: &mut Writer<W>, tag: &str, val: &str) -> Result<
     let mut e = BytesStart::new(tag);
     e.push_attribute(("val", val));
     w.write_event(Event::Empty(e))?;
+    Ok(())
+}
+/// The spreadsheet column letters for a 0-based column index (`A`, ..., `Z`, `AA`, ...).
+fn column(index: usize) -> String {
+    let mut n = index + 1;
+    let mut letters = Vec::new();
+    while n > 0 {
+        n -= 1;
+        letters.push(b'A' + (n % 26) as u8);
+        n /= 26;
+    }
+    letters.reverse();
+    String::from_utf8(letters).unwrap_or_default()
+}
+
+/// `Sheet1!$C$2:$C$<count + 1>`: the data cells of column `index` from row 2.
+fn cell_range(index: usize, count: usize) -> String {
+    let col = column(index);
+    format!("Sheet1!${col}$2:${col}${}", count.max(1) + 1)
+}
+
+/// An element whose value is its text, as `c:f` and `c:formatCode` are in the chart schema.
+fn text_el<W: std::io::Write>(w: &mut Writer<W>, tag: &str, text: &str) -> Result<()> {
+    w.write_event(Event::Start(BytesStart::new(tag)))?;
+    w.write_event(Event::Text(quick_xml::events::BytesText::new(text)))?;
+    w.write_event(Event::End(BytesEnd::new(tag)))?;
     Ok(())
 }
 fn bool_el<W: std::io::Write>(w: &mut Writer<W>, tag: &str, val: bool) -> Result<()> {
@@ -525,6 +625,51 @@ mod tests {
         assert!(x.contains("<c:xVal>"), "{x}");
         assert!(x.contains("<c:yVal>"), "{x}");
         assert!(!x.contains("<c:catAx>"), "{x}");
+    }
+
+    /// Quick Look hung on a document whose chart wrote these as `val` attributes; Word let
+    /// it pass.
+    #[test]
+    fn formulas_and_format_codes_are_element_text() {
+        for kind in [ChartKind::Bar, ChartKind::Scatter] {
+            let x = String::from_utf8(sample(kind).to_part_bytes().unwrap()).unwrap();
+            assert!(x.contains("<c:f>Sheet1!$B$1</c:f>"), "{x}");
+            assert!(x.contains("<c:f>Sheet1!$A$2:$A$4</c:f>"), "{x}");
+            assert!(x.contains("<c:f>Sheet1!$B$2:$B$4</c:f>"), "{x}");
+            assert!(!x.contains("c:externalData"), "{x}");
+            assert!(x.contains("<c:formatCode>General</c:formatCode>"), "{x}");
+            assert!(
+                !x.contains("<c:f val=") && !x.contains("<c:formatCode val="),
+                "{x}"
+            );
+        }
+    }
+
+    /// Quick Look renders a chart only when its data workbook is linked.
+    #[test]
+    fn a_chart_can_link_its_data_workbook() {
+        let mut chart = sample(ChartKind::Column);
+        chart.categories[1] = "R&D <2>".into();
+        let x = String::from_utf8(chart.to_part_bytes_with_data("rId1").unwrap()).unwrap();
+        assert!(
+            x.ends_with(r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#),
+            "{x}"
+        );
+        let sheet = String::from_utf8(chart.sheet_xml()).unwrap();
+        assert!(
+            sheet.contains(
+                r#"<c r="B1" t="inlineStr"><is><t xml:space="preserve">2024</t></is></c>"#
+            ),
+            "{sheet}"
+        );
+        assert!(
+            sheet.contains(r#"<t xml:space="preserve">R&amp;D &lt;2&gt;</t>"#),
+            "{sheet}"
+        );
+        assert!(sheet.contains(r#"<c r="B3"><v>20</v></c>"#), "{sheet}");
+        assert_eq!(column(0), "A");
+        assert_eq!(column(25), "Z");
+        assert_eq!(column(26), "AA");
     }
 
     #[test]

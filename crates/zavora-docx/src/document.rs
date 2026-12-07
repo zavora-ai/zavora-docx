@@ -22,6 +22,8 @@ use crate::paragraph::{Paragraph, ParagraphRef};
 use crate::style::{self, Style, StyleBuilder};
 use crate::table::{Table, TableRef};
 
+mod merge;
+
 /// A single comment, with optional threading (parent) and resolved state.
 #[derive(Debug, Clone)]
 struct CommentData {
@@ -37,6 +39,16 @@ struct CommentData {
     anchor_para: Option<usize>,
 }
 
+/// The comment parts an opened document came with, kept verbatim.
+#[derive(Debug, Clone)]
+struct BaseComments {
+    comments: Vec<u8>,
+    extended: Option<Vec<u8>>,
+    people: Option<Vec<u8>>,
+    /// Each comment's id and the w14:paraId of its last paragraph (threading uses it).
+    ids: Vec<(u32, Option<String>)>,
+}
+
 /// A Word document (.docx file).
 ///
 /// This is the main entry point for reading, creating, and modifying
@@ -50,9 +62,15 @@ pub struct Document {
     footnotes: Option<zavora_docx_oxml::footnotes::CT_Footnotes>,
     endnotes: Option<zavora_docx_oxml::footnotes::CT_Footnotes>,
     comments: Vec<CommentData>,
+    /// The comments part of an opened document, as read: comments added since are written
+    /// after its own, so none of them is lost.
+    base_comments: Option<BaseComments>,
     protection_type: Option<String>,
     /// Whether to force Word to recalculate fields (e.g. TOC PAGEREF) on open.
     update_fields: bool,
+    /// Whether `insert_toc` ran since the document was created or opened; saving then sets
+    /// the TOC's page numbers from the current layout.
+    toc_inserted: bool,
     /// Emit evenAndOddHeaders so verso/recto headers render distinctly.
     even_odd_headers: bool,
     /// Emit autoHyphenation so justified body text breaks long words.
@@ -94,13 +112,24 @@ impl Document {
             footnotes: None,
             endnotes: None,
             comments: Vec::new(),
+            base_comments: None,
             protection_type: None,
             update_fields: false,
+            toc_inserted: false,
             even_odd_headers: false,
             auto_hyphenation: false,
             doc_part_name: "/word/document.xml".to_string(),
             image_counter: 0,
-            settings: zavora_docx_oxml::settings::CT_Settings::default(),
+            // Word 2013+ compatibility, so Word does not open new documents in
+            // Compatibility Mode.
+            settings: zavora_docx_oxml::settings::CT_Settings {
+                extra_xml: vec![
+                    zavora_docx_oxml::settings::COMPAT_WORD_2013
+                        .as_bytes()
+                        .to_vec(),
+                ],
+                ..Default::default()
+            },
             app_properties: None,
             embedded_fonts: Vec::new(),
             building_blocks: Vec::new(),
@@ -239,6 +268,34 @@ impl Document {
             .and_then(|xml| zavora_docx_oxml::settings::CT_Settings::from_xml(xml).ok())
             .unwrap_or_default();
 
+        let base_comments = package.get_part("/word/comments.xml").map(|xml| {
+            let text = String::from_utf8_lossy(xml);
+            let ids =
+                regex::Regex::new(r#"(?s)<w:comment\b[^>]*?\bw:id="(\d+)"[^>]*>(.*?)</w:comment>"#)
+                    .map(|re| {
+                        re.captures_iter(&text)
+                            .filter_map(|c| {
+                                let id = c[1].parse().ok()?;
+                                let para_id = c[2]
+                                    .rmatch_indices("w14:paraId=\"")
+                                    .next()
+                                    .and_then(|(at, key)| c[2][at + key.len()..].split('"').next())
+                                    .map(str::to_string);
+                                Some((id, para_id))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            BaseComments {
+                comments: xml.to_vec(),
+                extended: package
+                    .get_part("/word/commentsExtended.xml")
+                    .map(<[u8]>::to_vec),
+                people: package.get_part("/word/people.xml").map(<[u8]>::to_vec),
+                ids,
+            }
+        });
+
         // Load extended properties (docProps/app.xml) for round-trip.
         let app_properties = package
             .get_part("/docProps/app.xml")
@@ -253,8 +310,10 @@ impl Document {
             footnotes,
             endnotes,
             comments: Vec::new(),
+            base_comments,
             protection_type: settings.protection.clone(),
             update_fields: settings.update_fields,
+            toc_inserted: false,
             even_odd_headers: settings.even_odd_headers,
             auto_hyphenation: settings.auto_hyphenation,
             doc_part_name,
@@ -284,8 +343,31 @@ impl Document {
 
     /// Write the in-memory document/styles back into the OPC package parts.
     fn flush_to_package(&mut self) -> Result<()> {
-        // Serialize document.xml
+        if self.toc_inserted {
+            // No fonts to lay the document out with: the numbers stay as they are.
+            self.update_toc_page_numbers().ok();
+        }
+
+        // Serialize document.xml. Every drawing is numbered afresh: Word wants each
+        // wp:docPr id unique, and new pictures, shapes and merged content all start at 1.
         let doc_xml = self.document.to_xml()?;
+        let doc_xml = match (
+            String::from_utf8(doc_xml),
+            regex::Regex::new(r#"(<wp:docPr\b[^>]*?\bid=")\d+(")"#),
+        ) {
+            (Ok(xml), Ok(doc_pr)) => {
+                let mut next = 0u32;
+                doc_pr
+                    .replace_all(&xml, |c: &regex::Captures<'_>| {
+                        next += 1;
+                        format!("{}{next}{}", &c[1], &c[2])
+                    })
+                    .into_owned()
+                    .into_bytes()
+            }
+            (Err(err), _) => err.into_bytes(),
+            (Ok(xml), Err(_)) => xml.into_bytes(),
+        };
         self.package.set_part(&self.doc_part_name, doc_xml);
 
         // Serialize styles.xml
@@ -398,12 +480,26 @@ impl Document {
 
         // Serialize comments.xml if we have comments
         if !self.comments.is_empty() {
+            // A comment's w14:paraId, whether it was added here or came with the file.
+            let para_id_of = |id: u32| {
+                self.comments
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.para_id.clone())
+                    .or_else(|| {
+                        self.base_comments.as_ref().and_then(|base| {
+                            base.ids
+                                .iter()
+                                .find(|(base_id, _)| *base_id == id)
+                                .and_then(|(_, para_id)| para_id.clone())
+                        })
+                    })
+            };
+
             // comments.xml — each comment paragraph carries a w14:paraId.
-            let mut xml = String::from(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
-            );
+            let mut added = String::new();
             for c in &self.comments {
-                xml.push_str(&format!(
+                added.push_str(&format!(
                     r#"<w:comment w:id="{}" w:author="{}" w:date="2026-01-01T00:00:00Z" w:initials=""><w:p w14:paraId="{}"><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:comment>"#,
                     c.id,
                     xml_escape(&c.author),
@@ -411,23 +507,34 @@ impl Document {
                     xml_escape(&c.text),
                 ));
             }
-            xml.push_str("</w:comments>");
-            self.package
-                .set_part("/word/comments.xml", xml.into_bytes());
+            let xml = splice_part(
+                self.base_comments.as_ref().map(|b| b.comments.as_slice()),
+                "w:comments",
+                &[
+                    (
+                        "xmlns:w",
+                        "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+                    ),
+                    (
+                        "xmlns:w14",
+                        "http://schemas.microsoft.com/office/word/2010/wordml",
+                    ),
+                ],
+                &added,
+            );
+            self.package.set_part("/word/comments.xml", xml);
             self.package.content_types.add_override(
                 "/word/comments.xml",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml",
             );
 
             // commentsExtended.xml — threading (paraIdParent) and resolved (done).
-            let mut ext = String::from(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">"#,
-            );
+            let mut ext = String::new();
             for c in &self.comments {
                 let parent_attr = c
                     .parent
-                    .and_then(|pid| self.comments.iter().find(|x| x.id == pid))
-                    .map(|pc| format!(r#" w15:paraIdParent="{}""#, pc.para_id))
+                    .and_then(para_id_of)
+                    .map(|para_id| format!(r#" w15:paraIdParent="{para_id}""#))
                     .unwrap_or_default();
                 ext.push_str(&format!(
                     r#"<w15:commentEx w15:paraId="{}"{} w15:done="{}"/>"#,
@@ -436,9 +543,18 @@ impl Document {
                     if c.resolved { "1" } else { "0" },
                 ));
             }
-            ext.push_str("</w15:commentsEx>");
-            self.package
-                .set_part("/word/commentsExtended.xml", ext.into_bytes());
+            let ext = splice_part(
+                self.base_comments
+                    .as_ref()
+                    .and_then(|b| b.extended.as_deref()),
+                "w15:commentsEx",
+                &[(
+                    "xmlns:w15",
+                    "http://schemas.microsoft.com/office/word/2012/wordml",
+                )],
+                &ext,
+            );
+            self.package.set_part("/word/commentsExtended.xml", ext);
             self.package.content_types.add_override(
                 "/word/commentsExtended.xml",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml",
@@ -452,23 +568,35 @@ impl Document {
 
             // people.xml — unique comment authors (w15:person), referenced by
             // commentsExtended consumers for author identity.
+            let base_people = self
+                .base_comments
+                .as_ref()
+                .and_then(|b| b.people.as_deref());
+            let known_people = base_people.map(String::from_utf8_lossy).unwrap_or_default();
             let mut authors: Vec<&str> = Vec::new();
             for c in &self.comments {
-                if !authors.contains(&c.author.as_str()) {
+                let person = format!(r#"w15:author="{}""#, xml_escape(&c.author));
+                if !authors.contains(&c.author.as_str()) && !known_people.contains(&person) {
                     authors.push(&c.author);
                 }
             }
-            let mut ppl = String::from(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:people xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">"#,
-            );
+            let mut ppl = String::new();
             for a in &authors {
                 ppl.push_str(&format!(
                     r#"<w15:person w15:author="{a}"><w15:presenceInfo w15:providerId="None" w15:userId="{a}"/></w15:person>"#,
                     a = xml_escape(a)
                 ));
             }
-            ppl.push_str("</w15:people>");
-            self.package.set_part("/word/people.xml", ppl.into_bytes());
+            let ppl = splice_part(
+                base_people,
+                "w15:people",
+                &[(
+                    "xmlns:w15",
+                    "http://schemas.microsoft.com/office/word/2012/wordml",
+                )],
+                &ppl,
+            );
+            self.package.set_part("/word/people.xml", ppl);
             self.package.content_types.add_override(
                 "/word/people.xml",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml",
@@ -681,19 +809,45 @@ impl Document {
         height: Length,
     ) {
         use zavora_docx_opc::relationship::rel_types;
-        let part_xml = match chart.to_part_bytes() {
-            Ok(b) => b,
-            Err(_) => return,
-        };
-        // Unique chart part name.
-        let n = self
-            .package
-            .parts
-            .keys()
-            .filter(|k| k.starts_with("/word/charts/chart"))
-            .count()
-            + 1;
+        // The first chart number free in this package, which an opened file may have left
+        // with gaps.
+        let n = (1..)
+            .find(|n| {
+                self.package
+                    .get_part(&format!("/word/charts/chart{n}.xml"))
+                    .is_none()
+            })
+            .unwrap_or(1);
         let part_name = format!("/word/charts/chart{n}.xml");
+        // The chart's data as an embedded workbook: Word opens it for "Edit Data", and Quick
+        // Look will not render a chart without one.
+        let workbook = chart_workbook(&chart.sheet_xml());
+        let part_xml = match &workbook {
+            Some(_) => chart.to_part_bytes_with_data("rId1"),
+            None => chart.to_part_bytes(),
+        };
+        let Ok(part_xml) = part_xml else {
+            return;
+        };
+        if let Some(workbook) = workbook {
+            let embedding = (1..)
+                .map(|m| format!("/word/embeddings/Microsoft_Excel_Worksheet{m}.xlsx"))
+                .find(|name| self.package.get_part(name).is_none())
+                .unwrap_or_else(|| "/word/embeddings/Microsoft_Excel_Worksheet.xlsx".into());
+            self.package.set_part(&embedding, workbook);
+            self.package.content_types.add_override(
+                &embedding,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            );
+            let target = format!("..{}", embedding.trim_start_matches("/word"));
+            let rels = self.package.get_or_create_part_rels(&part_name);
+            rels.items.clear();
+            rels.add_with_id(
+                "rId1",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package",
+                &target,
+            );
+        }
         self.package.set_part(&part_name, part_xml);
         self.package.content_types.add_override(
             &part_name,
@@ -751,6 +905,49 @@ impl Document {
             .paragraphs_mut()
             .nth(index)
             .map(|p| Paragraph { inner: p })
+    }
+
+    /// The text of the body paragraph that starts the bookmark `name`, or `None` when no
+    /// body paragraph does (a bookmark in a table cell, header or note is not found).
+    pub fn bookmarked_text(&self, name: &str) -> Option<String> {
+        let wanted = format!(
+            r#"w:name="{}""#,
+            zavora_docx_oxml::raw_xml::escape_xml(name)
+        );
+        self.document
+            .body
+            .paragraphs()
+            .find(|p| {
+                p.extra_xml.iter().any(|(_, xml)| {
+                    let xml = String::from_utf8_lossy(xml);
+                    xml.contains("bookmarkStart") && xml.contains(&wanted)
+                })
+            })
+            .map(|p| ParagraphRef { inner: p }.text())
+    }
+
+    /// Insert a cross-reference (`REF` field) to the bookmark `name` at the end of the paragraph
+    /// at `paragraph_index`, showing the bookmarked text until Word updates the field.
+    ///
+    /// Returns the text the reference shows: the bookmarked paragraph's text, or the bookmark
+    /// name when [`bookmarked_text`](Self::bookmarked_text) cannot find it. Returns `None`, and
+    /// changes nothing, when there is no paragraph at `paragraph_index`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut doc = zavora_docx::Document::new();
+    /// doc.add_paragraph("Results").bookmark(1, "results");
+    /// doc.add_paragraph("See ");
+    /// assert_eq!(doc.cross_reference(1, "results").as_deref(), Some("Results"));
+    /// ```
+    pub fn cross_reference(&mut self, paragraph_index: usize, name: &str) -> Option<String> {
+        let shown = self
+            .bookmarked_text(name)
+            .unwrap_or_else(|| name.to_string());
+        self.paragraph_mut(paragraph_index)?
+            .cross_reference_showing(name, &shown);
+        Some(shown)
     }
 
     // ---- Table access ----
@@ -967,7 +1164,7 @@ impl Document {
     }
 
     /// Add an inline picture with extra features (rotation, crop, border,
-    /// shadow, flips, alt-text title) via
+    /// shadow, flips, alt text and title) via
     /// [`PicProps`](zavora_docx_oxml::drawing::PicProps).
     pub fn add_picture_with(
         &mut self,
@@ -979,6 +1176,7 @@ impl Document {
     ) -> Paragraph<'_> {
         let rel_id = self.embed_image(image_data, image_filename);
         let mut inline = CT_Inline::new(&rel_id, width.to_emu(), height.to_emu());
+        inline.description = props.description.clone();
         inline.props = props;
         let drawing = CT_Drawing::inline(inline);
         let run = CT_R {
@@ -1130,23 +1328,46 @@ impl Document {
     ///
     /// Public so callers can pre-embed an image and then pass the returned
     /// `rel_id` to [`crate::Cell::add_picture`] for inline cell images.
+    ///
+    /// The part's format comes from the bytes ([`crate::ImageFormat::detect`]); `filename`'s
+    /// extension is used only for formats not recognised there, such as SVG. An image never
+    /// replaces a media part already in the package.
     pub fn embed_image(&mut self, image_data: &[u8], filename: &str) -> String {
         use zavora_docx_opc::relationship::rel_types;
 
-        // Determine content type from extension
-        let ext = filename.rsplit('.').next().unwrap_or("png").to_lowercase();
-        let content_type = match ext.as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            "tiff" | "tif" => "image/tiff",
-            "svg" => "image/svg+xml",
-            _ => "image/png",
+        let (ext, content_type) = match crate::ImageFormat::detect(image_data) {
+            Some(format) => (format.extension().to_string(), format.content_type()),
+            None => {
+                let ext = filename
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_lowercase())
+                    .filter(|ext| {
+                        (1..=5).contains(&ext.len())
+                            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                    })
+                    .unwrap_or_else(|| "png".to_string());
+                let content_type = match ext.as_str() {
+                    "svg" => "image/svg+xml",
+                    "emf" => "image/x-emf",
+                    "wmf" => "image/x-wmf",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "gif" => "image/gif",
+                    "bmp" => "image/bmp",
+                    "tiff" | "tif" => "image/tiff",
+                    _ => "image/png",
+                };
+                (ext, content_type)
+            }
         };
 
-        // Generate a unique part name using cached counter
-        let image_num = self.next_image_number();
+        // Media names in an opened file need not run in sequence: skip every taken number.
+        let image_num = loop {
+            let n = self.next_image_number();
+            let prefix = format!("/word/media/image{n}.");
+            if !self.package.parts.keys().any(|k| k.starts_with(&prefix)) {
+                break n;
+            }
+        };
         let part_name = format!("/word/media/image{image_num}.{ext}");
 
         // Store the image data
@@ -1168,7 +1389,20 @@ impl Document {
     /// Creates a header part with the given text and references it from
     /// the section properties.
     pub fn set_header(&mut self, text: &str) {
-        self.set_header_footer_part(text, true, HdrFtrType::Default);
+        self.set_header_footer_part(text, true, HdrFtrType::Default, false);
+    }
+
+    /// Set the default header text, writing each `{{PAGE}}` as a page-number field and each
+    /// `{{NUMPAGES}}` as a page-count field, so Word and the PDF renderer show the numbers.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut doc = zavora_docx::Document::new();
+    /// doc.set_header_with_fields("Report, page {{PAGE}}");
+    /// ```
+    pub fn set_header_with_fields(&mut self, text: &str) {
+        self.set_header_footer_part(text, true, HdrFtrType::Default, true);
     }
 
     /// Enable automatic hyphenation — breaks long words across lines, reducing
@@ -1317,7 +1551,20 @@ impl Document {
 
     /// Set the default footer text.
     pub fn set_footer(&mut self, text: &str) {
-        self.set_header_footer_part(text, false, HdrFtrType::Default);
+        self.set_header_footer_part(text, false, HdrFtrType::Default, false);
+    }
+
+    /// Set the default footer text, writing each `{{PAGE}}` as a page-number field and each
+    /// `{{NUMPAGES}}` as a page-count field, so Word and the PDF renderer show the numbers.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut doc = zavora_docx::Document::new();
+    /// doc.set_footer_with_fields("Page {{PAGE}} of {{NUMPAGES}}");
+    /// ```
+    pub fn set_footer_with_fields(&mut self, text: &str) {
+        self.set_header_footer_part(text, false, HdrFtrType::Default, true);
     }
 
     /// Set a footer with a centered page number field.
@@ -1357,7 +1604,7 @@ impl Document {
 
         let rel_target = "footer1.xml";
         let rels = self.package.get_or_create_part_rels(&self.doc_part_name);
-        let rel_id = rels.add(rel_types::FOOTER, rel_target);
+        let rel_id = rels.add_if_absent(rel_types::FOOTER, rel_target);
 
         let sect = self.section_properties_mut();
         sect.footer_refs
@@ -1371,22 +1618,51 @@ impl Document {
     /// Set the first-page header text.
     pub fn set_first_page_header(&mut self, text: &str) {
         self.set_different_first_page(true);
-        self.set_header_footer_part(text, true, HdrFtrType::First);
+        self.set_header_footer_part(text, true, HdrFtrType::First, false);
     }
 
     /// Set the first-page footer text.
     pub fn set_first_page_footer(&mut self, text: &str) {
         self.set_different_first_page(true);
-        self.set_header_footer_part(text, false, HdrFtrType::First);
+        self.set_header_footer_part(text, false, HdrFtrType::First, false);
     }
 
-    fn set_header_footer_part(&mut self, text: &str, is_header: bool, hdr_type: HdrFtrType) {
+    fn set_header_footer_part(
+        &mut self,
+        text: &str,
+        is_header: bool,
+        hdr_type: HdrFtrType,
+        fields: bool,
+    ) {
         use zavora_docx_opc::relationship::rel_types;
+        use zavora_docx_oxml::text::FieldType;
 
         let mut hdr_ftr = CT_HdrFtr::new();
         let mut p = CT_P::new();
-        if !text.is_empty() {
-            p.add_run(text);
+        let mut rest = text;
+        while fields && !rest.is_empty() {
+            let next = [
+                ("{{PAGE}}", FieldType::Page),
+                ("{{NUMPAGES}}", FieldType::NumPages),
+            ]
+            .into_iter()
+            .filter_map(|(token, field_type)| rest.find(token).map(|at| (at, token, field_type)))
+            .min_by_key(|(at, ..)| *at);
+            let Some((at, token, field_type)) = next else {
+                break;
+            };
+            if at > 0 {
+                p.add_run(&rest[..at]);
+            }
+            p.runs.push(CT_R {
+                properties: None,
+                content: vec![RunContent::Field { field_type }],
+                extra_xml: Vec::new(),
+            });
+            rest = &rest[at + token.len()..];
+        }
+        if !rest.is_empty() {
+            p.add_run(rest);
         }
         hdr_ftr.paragraphs.push(p);
 
@@ -1429,7 +1705,7 @@ impl Document {
         // Add relationship
         let rel_target = part_name.trim_start_matches("/word/");
         let rels = self.package.get_or_create_part_rels(&self.doc_part_name);
-        let rel_id = rels.add(rel_type, rel_target);
+        let rel_id = rels.add_if_absent(rel_type, rel_target);
 
         // Add reference in section properties
         let sect = self.section_properties_mut();
@@ -2409,8 +2685,27 @@ impl Document {
 
     /// Add a comment to the document. Returns the comment ID.
     /// Use the ID with `paragraph.comment_start(id)` and `paragraph.comment_end(id)` to mark the commented range.
+    ///
+    /// Pick an id not in [`Document::comment_ids`]: an opened document keeps its own comments.
     pub fn add_comment(&mut self, id: u32, author: &str, text: &str) {
         self.push_comment(id, author, text, None, false);
+    }
+
+    /// The ids of every comment: those the document was opened with, then those added since.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut doc = zavora_docx::Document::new();
+    /// doc.add_comment(7, "Reviewer", "Check this figure.");
+    /// assert_eq!(doc.comment_ids(), vec![7]);
+    /// ```
+    pub fn comment_ids(&self) -> Vec<u32> {
+        self.base_comments
+            .iter()
+            .flat_map(|base| base.ids.iter().map(|(id, _)| *id))
+            .chain(self.comments.iter().map(|c| c.id))
+            .collect()
     }
 
     /// Add a threaded reply to an existing comment.
@@ -2418,12 +2713,24 @@ impl Document {
         self.push_comment(id, author, text, Some(parent_id), false);
         // A reply must also be anchored in the body (Word hides comments with
         // no commentReference). Place its reference at the parent's anchor.
-        if let Some(anchor) = self
+        // A comment the document came with is anchored where its reference mark is.
+        let reference = format!(r#"w:id="{parent_id}""#);
+        let anchor = self
             .comments
             .iter()
             .find(|c| c.id == parent_id)
             .and_then(|c| c.anchor_para)
-        {
+            .or_else(|| {
+                self.document.body.paragraphs().position(|p| {
+                    p.runs.iter().flat_map(|r| &r.content).any(|c| {
+                        matches!(c, RunContent::Raw(raw) if {
+                            let raw = String::from_utf8_lossy(raw);
+                            raw.contains("commentReference") && raw.contains(&reference)
+                        })
+                    })
+                })
+            });
+        if let Some(anchor) = anchor {
             if let Some(mut para) = self.paragraph_mut(anchor) {
                 para.comment_reference(id);
             }
@@ -2479,8 +2786,13 @@ impl Document {
     }
 
     /// Set a diagonal text watermark (e.g. "DRAFT", "CONFIDENTIAL") on every page.
+    ///
+    /// `color` is a six-digit hex colour, with or without a leading `#`; any other value draws
+    /// the watermark in silver (`C0C0C0`). Calling this again replaces the watermark.
     pub fn set_text_watermark(&mut self, text: &str, color: &str, rotation: Option<i32>) {
         let rot = rotation.unwrap_or(-45);
+        let color = hex_color(color).unwrap_or_else(|| "C0C0C0".to_string());
+        let text = zavora_docx_oxml::raw_xml::escape_xml(text);
         let mut xml = String::new();
         xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
         xml.push_str("<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:w10=\"urn:schemas-microsoft-com:office:word\">");
@@ -2489,16 +2801,16 @@ impl Document {
         xml.push_str("<v:shape id=\"PowerPlusWaterMarkObject\" type=\"#_x0000_t136\" style=\"position:absolute;margin-left:0;margin-top:0;width:527.85pt;height:131.95pt;rotation:");
         xml.push_str(&rot.to_string());
         xml.push_str(";z-index:-251658752;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin\" o:allowincell=\"f\" fillcolor=\"#");
-        xml.push_str(color);
+        xml.push_str(&color);
         xml.push_str("\" stroked=\"f\"><v:fill opacity=\".5\"/><v:textpath style=\"font-family:&quot;Calibri&quot;;font-size:1pt\" string=\"");
-        xml.push_str(text);
+        xml.push_str(&text);
         xml.push_str("\"/><w10:wrap anchorx=\"margin\" anchory=\"margin\"/></v:shape>");
         xml.push_str("</w:pict></w:r></w:p></w:hdr>");
 
         let rel_id = self
             .package
             .get_or_create_part_rels(&self.doc_part_name)
-            .add(
+            .add_if_absent(
                 zavora_docx_opc::relationship::rel_types::HEADER,
                 "header_watermark.xml",
             );
@@ -2534,8 +2846,7 @@ impl Document {
             zavora_docx_oxml::footnotes::CT_Footnotes::new()
         });
         let id = footnotes.footnotes.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-        let mut para = zavora_docx_oxml::text::CT_P::new();
-        para.add_run(text);
+        let para = note_paragraph(b"<w:footnoteRef/>", text);
         footnotes
             .footnotes
             .push(zavora_docx_oxml::footnotes::CT_Footnote {
@@ -2557,8 +2868,7 @@ impl Document {
             zavora_docx_oxml::footnotes::CT_Footnotes::new()
         });
         let id = endnotes.footnotes.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-        let mut para = zavora_docx_oxml::text::CT_P::new();
-        para.add_run(text);
+        let para = note_paragraph(b"<w:endnoteRef/>", text);
         endnotes
             .footnotes
             .push(zavora_docx_oxml::footnotes::CT_Footnote {
@@ -2582,7 +2892,8 @@ impl Document {
                             .map(|p| p.text())
                             .collect::<Vec<_>>()
                             .join("\n");
-                        (f.id, text)
+                        // The space after the note's own number is not part of its text.
+                        (f.id, text.trim_start().to_string())
                     })
                     .collect()
             })
@@ -2603,7 +2914,8 @@ impl Document {
                             .map(|p| p.text())
                             .collect::<Vec<_>>()
                             .join("\n");
-                        (f.id, text)
+                        // The space after the note's own number is not part of its text.
+                        (f.id, text.trim_start().to_string())
                     })
                     .collect()
             })
@@ -2641,26 +2953,62 @@ impl Document {
 
     /// Enable line numbering in the document.
     /// `count_by` = show every Nth number (1 = every line, 5 = every 5th).
-    /// `restart` = "continuous", "newPage", or "newSection".
+    /// `restart` = "continuous", "newPage", or "newSection"; any other value is written as
+    /// "continuous". Calling this again replaces the earlier setting.
     pub fn set_line_numbering(&mut self, count_by: u32, restart: &str) {
+        let restart = match restart {
+            "newPage" | "newSection" => restart,
+            _ => "continuous",
+        };
         let xml = format!(
-            r#"<w:lnNumType w:countBy="{}" w:restart="{}" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
-            count_by, restart
+            r#"<w:lnNumType w:countBy="{}" w:restart="{restart}" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+            count_by.max(1)
         );
-        self.section_properties_mut()
-            .extra_xml
-            .push(xml.into_bytes());
+        let extras = &mut self.section_properties_mut().extra_xml;
+        extras.retain(|raw| !raw.starts_with(b"<w:lnNumType"));
+        extras.push(xml.into_bytes());
     }
 
     /// Set the document theme colors and fonts. Creates/replaces word/theme/theme1.xml.
+    ///
+    /// `colors` are `(slot, hex)` pairs for the twelve scheme slots: `dk1`, `lt1`, `dk2`,
+    /// `lt2`, `accent1` to `accent6`, `hlink` and `folHlink`. A slot left out, or given a value
+    /// that is not a six-digit hex colour, keeps the Office default; other names are ignored.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut doc = zavora_docx::Document::new();
+    /// doc.set_theme(&[("accent1", "#2980B9")], "Georgia", "Calibri");
+    /// ```
     pub fn set_theme(&mut self, colors: &[(&str, &str)], major_font: &str, minor_font: &str) {
+        // Word needs all twelve slots, in schema order, each holding only a colour.
+        const SLOTS: [(&str, &str); 12] = [
+            ("dk1", "000000"),
+            ("lt1", "FFFFFF"),
+            ("dk2", "44546A"),
+            ("lt2", "E7E6E6"),
+            ("accent1", "4472C4"),
+            ("accent2", "ED7D31"),
+            ("accent3", "A5A5A5"),
+            ("accent4", "FFC000"),
+            ("accent5", "5B9BD5"),
+            ("accent6", "70AD47"),
+            ("hlink", "0563C1"),
+            ("folHlink", "954F72"),
+        ];
         let mut color_xml = String::new();
-        for (name, hex) in colors {
-            color_xml.push_str(&format!(
-                r#"<a:{} lastClr="{}"><a:srgbClr val="{}"/></a:{}>"#,
-                name, hex, hex, name
-            ));
+        for (slot, default) in SLOTS {
+            let hex = colors
+                .iter()
+                .rev()
+                .find(|(name, _)| *name == slot)
+                .and_then(|(_, hex)| hex_color(hex))
+                .unwrap_or_else(|| default.to_string());
+            color_xml.push_str(&format!(r#"<a:{slot}><a:srgbClr val="{hex}"/></a:{slot}>"#));
         }
+        let major_font = zavora_docx_oxml::raw_xml::escape_xml(major_font);
+        let minor_font = zavora_docx_oxml::raw_xml::escape_xml(minor_font);
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Custom Theme"><a:themeElements><a:clrScheme name="Custom">{}</a:clrScheme><a:fontScheme name="Custom"><a:majorFont><a:latin typeface="{}"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="{}"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="Custom"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#,
             color_xml, major_font, minor_font
@@ -2673,7 +3021,7 @@ impl Document {
         );
         self.package
             .get_or_create_part_rels(&self.doc_part_name)
-            .add(
+            .add_if_absent(
                 "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme",
                 "theme/theme1.xml",
             );
@@ -2683,17 +3031,33 @@ impl Document {
 
     /// Append the content of another document to this document.
     ///
-    /// Copies all body content (paragraphs and tables) from the other document.
-    /// Handles style deduplication and numbering remapping.
+    /// Copies the other document's body (paragraphs, tables and other content) with what it
+    /// refers to: styles and numbering it lacks, the pictures, charts, embedded objects and
+    /// hyperlinks it shows, and its comments, footnotes and endnotes, each under a new id.
+    /// Bookmarks whose names this document already uses are renamed, with the references to
+    /// them. Headers, footers and the other document's final section settings are not copied,
+    /// and a comment from the other document's file keeps its text but not its formatting.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut report = zavora_docx::Document::new();
+    /// report.add_paragraph("Summary");
+    /// let mut annex = zavora_docx::Document::new();
+    /// annex.add_paragraph("Annex");
+    /// annex.add_footnote("Source: survey.");
+    /// report.append(&annex);
+    /// assert_eq!(report.paragraphs().len(), 2);
+    /// ```
     pub fn append(&mut self, other: &Document) {
         self.merge_styles(other);
 
         let start_idx = self.document.body.content.len();
-        for content in &other.document.body.content {
-            self.document.body.content.push(content.clone());
-        }
+        let incoming = self.import_body(other);
+        let count = incoming.len();
+        self.document.body.content.extend(incoming);
 
-        self.remap_merged_numbering(other, start_idx);
+        self.remap_merged_numbering(other, start_idx, count);
     }
 
     /// Append the content of another document with a section break.
@@ -2727,19 +3091,20 @@ impl Document {
         self.append(other);
     }
 
-    /// Insert the content of another document at a specified body index.
+    /// Insert the content of another document at a specified body index, with what it refers
+    /// to, as [`append`](Self::append) does.
     pub fn insert_document(&mut self, index: usize, other: &Document) {
         self.merge_styles(other);
 
         let insert_at = index.min(self.document.body.content.len());
-        for (i, content) in other.document.body.content.iter().enumerate() {
-            self.document
-                .body
-                .content
-                .insert(insert_at + i, content.clone());
-        }
+        let incoming = self.import_body(other);
+        let count = incoming.len();
+        self.document
+            .body
+            .content
+            .splice(insert_at..insert_at, incoming);
 
-        self.remap_merged_numbering(other, insert_at);
+        self.remap_merged_numbering(other, insert_at, count);
     }
 
     /// Merge styles from another document, avoiding duplicates.
@@ -2752,19 +3117,15 @@ impl Document {
     }
 
     /// Merge numbering from another document and remap IDs in the merged content.
-    /// `start_idx` is the index where the other document's content starts in self.
-    fn remap_merged_numbering(&mut self, other: &Document, start_idx: usize) {
+    /// The other document's content is the `count` items from `start_idx`.
+    fn remap_merged_numbering(&mut self, other: &Document, start_idx: usize, count: usize) {
         let Some(other_numbering) = &other.numbering else {
             return;
         };
 
-        let numbering =
-            self.numbering
-                .get_or_insert_with(|| zavora_docx_oxml::numbering::CT_Numbering {
-                    abstract_nums: Vec::new(),
-                    nums: Vec::new(),
-                    extra_xml: Vec::new(),
-                });
+        let numbering = self
+            .numbering
+            .get_or_insert_with(zavora_docx_oxml::numbering::CT_Numbering::new);
 
         // Find max existing IDs to avoid collision
         let max_abstract_id = numbering
@@ -2794,9 +3155,7 @@ impl Document {
         }
 
         // Remap numId references in the merged content
-        let incoming_count = other.document.body.content.len();
-        for content in self.document.body.content[start_idx..start_idx + incoming_count].iter_mut()
-        {
+        for content in self.document.body.content[start_idx..start_idx + count].iter_mut() {
             Self::remap_num_ids(content, num_offset);
         }
     }
@@ -2846,18 +3205,52 @@ impl Document {
     /// Insert a Table of Contents at the given body content index.
     ///
     /// Scans the document for heading paragraphs (Heading1..HeadingN where N <= max_level),
-    /// inserts bookmark markers at each heading, and generates TOC entry paragraphs
-    /// with internal hyperlinks and dot-leader tab stops.
+    /// bookmarks each heading, and inserts a Word TOC field whose entries are hyperlinked
+    /// runs with a dot-leader tab and a `PAGEREF` page number. The entries are ordinary runs,
+    /// so their text shows in [`Document::to_plain_text`], the PDF and the page images.
+    ///
+    /// Page numbers come from this library's own layout of the document
+    /// ([`Document::update_toc_page_numbers`]). They are refreshed on every PDF or page render
+    /// and on each save; without fonts to lay the document out, every entry shows page 1.
+    /// Word shows the saved numbers as they are and recomputes them when the reader updates
+    /// the field, or on open after [`Document::set_update_fields`] (Word then asks first).
     ///
     /// # Arguments
     /// * `index` - Body content index at which to insert the TOC
     /// * `max_level` - Maximum heading level to include (1-9, typically 3)
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut doc = zavora_docx::Document::new();
+    /// doc.add_paragraph("Overview").style("Heading1");
+    /// assert_eq!(doc.insert_toc(0, 3), 1);
+    /// assert!(doc.to_plain_text().contains("Overview\t"));
+    /// ```
     pub fn insert_toc(&mut self, index: usize, max_level: u32) -> usize {
         use zavora_docx_oxml::borders::{CT_TabStop, CT_Tabs};
         use zavora_docx_oxml::shared::{ST_TabJc, ST_TabLeader};
+        use zavora_docx_oxml::text::HyperlinkSpan;
         use zavora_docx_oxml::units::Twips;
 
         let max_level = max_level.clamp(1, 9);
+
+        // Bookmark ids and `_Toc` names already in the body (an earlier TOC, a merged
+        // document, a file Word wrote) must not be reused.
+        let body_xml =
+            String::from_utf8(self.document.to_xml().unwrap_or_default()).unwrap_or_default();
+        let max_number = |pattern: &str| {
+            regex::Regex::new(pattern)
+                .map(|re| {
+                    re.captures_iter(&body_xml)
+                        .filter_map(|c| c[1].parse::<u64>().ok())
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        };
+        let mut bookmark_id = max_number(r#"\bw:id="(\d+)""#).max(99) + 1;
+        let mut toc_number = max_number(r#"w:name="_Toc(\d+)""#);
 
         // Step 1: Collect heading info from the document body
         struct HeadingInfo {
@@ -2868,8 +3261,6 @@ impl Document {
         }
 
         let mut headings = Vec::new();
-        let mut toc_counter = 0u32;
-
         for (idx, content) in self.document.body.content.iter().enumerate() {
             if let BodyContent::Paragraph(p) = content
                 && let Some(level) = Self::detect_heading_level_for_toc(p)
@@ -2877,24 +3268,21 @@ impl Document {
             {
                 let text = p.text();
                 if !text.trim().is_empty() {
-                    toc_counter += 1;
+                    toc_number += 1;
                     headings.push(HeadingInfo {
                         content_index: idx,
                         level,
                         text,
-                        bookmark_name: format!("_Toc{toc_counter}"),
+                        bookmark_name: format!("_Toc{toc_number}"),
                     });
                 }
             }
         }
-
-        // Step 2: Insert bookmark markers at each heading paragraph (as raw XML in extra_xml)
-        // We insert bookmarkStart/bookmarkEnd as extra_xml at position 0 in the paragraph.
-        // Adjust for insertions that shift indices.
         if headings.is_empty() {
             return 0;
         }
-        let mut bookmark_id = 100; // Start at a high ID to avoid collision
+
+        // Step 2: Bookmark each heading: start before its runs, end after them.
         for heading in &headings {
             if let Some(BodyContent::Paragraph(p)) =
                 self.document.body.content.get_mut(heading.content_index)
@@ -2904,9 +3292,7 @@ impl Document {
                     heading.bookmark_name
                 );
                 let bm_end = format!("<w:bookmarkEnd w:id=\"{bookmark_id}\"/>");
-                // Insert at position 0 (before runs)
-                p.extra_xml.push((0, bm_start.into_bytes()));
-                // Insert at end (after runs)
+                p.extra_xml.insert(0, (0, bm_start.into_bytes()));
                 p.extra_xml.push((p.runs.len(), bm_end.into_bytes()));
                 bookmark_id += 1;
             }
@@ -2949,12 +3335,13 @@ impl Document {
         });
         toc_paragraphs.push(title_p);
 
-        let esc = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
+        // A run holding one field character or instruction, kept verbatim.
+        let raw_run = |xml: String| CT_R {
+            properties: None,
+            content: vec![RunContent::Raw(xml.into_bytes())],
+            extra_xml: Vec::new(),
         };
-        let last = headings.len().saturating_sub(1);
+        let last = headings.len() - 1;
         for (i, heading) in headings.iter().enumerate() {
             let mut p = CT_P::new();
 
@@ -2966,32 +3353,46 @@ impl Document {
                 ..Default::default()
             });
 
-            // Build the entry body as raw XML matching Word's real TOC: the page
-            // number is a complex PAGEREF field nested INSIDE the hyperlink.
-            let bm = &heading.bookmark_name;
-            let mut xml = String::new();
+            // Word's own TOC shape: the TOC field opens in the first entry and closes in the
+            // last; each entry is a hyperlink to its heading's bookmark holding the text, a
+            // tab and a nested PAGEREF field whose result is the page number.
             if i == 0 {
-                xml.push_str(r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#);
+                p.runs
+                    .push(raw_run(r#"<w:fldChar w:fldCharType="begin"/>"#.into()));
+                p.runs.push(raw_run(format!(
+                    r#"<w:instrText xml:space="preserve"> TOC \o "1-{max_level}" \h \z \u </w:instrText>"#
+                )));
+                p.runs
+                    .push(raw_run(r#"<w:fldChar w:fldCharType="separate"/>"#.into()));
             }
-            xml.push_str(&format!(
-                concat!(
-                    r#"<w:hyperlink w:anchor="{bm}" w:history="1">"#,
-                    r#"<w:r><w:rPr><w:noProof/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#,
-                    r#"<w:r><w:rPr><w:noProof/><w:webHidden/></w:rPr><w:tab/></w:r>"#,
-                    r#"<w:r><w:rPr><w:noProof/><w:webHidden/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>"#,
-                    r#"<w:r><w:rPr><w:noProof/><w:webHidden/></w:rPr><w:instrText xml:space="preserve"> PAGEREF {bm} \h </w:instrText></w:r>"#,
-                    r#"<w:r><w:rPr><w:noProof/><w:webHidden/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>"#,
-                    r#"<w:r><w:rPr><w:noProof/><w:webHidden/></w:rPr><w:t>1</w:t></w:r>"#,
-                    r#"<w:r><w:rPr><w:noProof/><w:webHidden/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>"#,
-                    r#"</w:hyperlink>"#,
-                ),
-                bm = esc(bm),
-                text = esc(&heading.text),
-            ));
+            let bm = &heading.bookmark_name;
+            let run_start = p.runs.len();
+            p.runs.push(CT_R::new(&heading.text));
+            p.runs.push(CT_R {
+                properties: None,
+                content: vec![RunContent::Tab],
+                extra_xml: Vec::new(),
+            });
+            p.runs
+                .push(raw_run(r#"<w:fldChar w:fldCharType="begin"/>"#.into()));
+            p.runs.push(raw_run(format!(
+                r#"<w:instrText xml:space="preserve"> PAGEREF {bm} \h </w:instrText>"#
+            )));
+            p.runs
+                .push(raw_run(r#"<w:fldChar w:fldCharType="separate"/>"#.into()));
+            p.runs.push(CT_R::new("1"));
+            p.runs
+                .push(raw_run(r#"<w:fldChar w:fldCharType="end"/>"#.into()));
+            p.hyperlinks.push(HyperlinkSpan {
+                rel_id: None,
+                anchor: Some(bm.clone()),
+                run_start,
+                run_end: p.runs.len(),
+            });
             if i == last {
-                xml.push_str(r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#);
+                p.runs
+                    .push(raw_run(r#"<w:fldChar w:fldCharType="end"/>"#.into()));
             }
-            p.extra_xml.push((0, xml.into_bytes()));
 
             toc_paragraphs.push(p);
         }
@@ -3005,10 +3406,43 @@ impl Document {
                 .insert(insert_at + i, BodyContent::Paragraph(p));
         }
 
-        // Force Word to recalculate PAGEREF fields on open so page numbers resolve.
-        self.update_fields = true;
+        self.toc_inserted = true;
+        // No fonts to lay the document out with: the entries keep page 1 until Word updates.
+        self.update_toc_page_numbers().ok();
 
         headings.len()
+    }
+
+    /// Set the cached result of every `PAGEREF` field in the body (the page numbers of a
+    /// table of contents) to the page this library's layout puts the bookmarked paragraph on.
+    /// Returns how many page numbers were set.
+    ///
+    /// [`Document::insert_toc`] and the PDF and page renderers do this, and saving does it
+    /// for a TOC inserted since the document was opened; call it to bring the numbers of a
+    /// TOC that came from elsewhere up to date in the saved file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document cannot be laid out, for example when no font is
+    /// available.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut doc = zavora_docx::Document::new();
+    /// doc.add_paragraph("Overview").style("Heading1");
+    /// doc.insert_toc(0, 3);
+    /// let _set = doc.update_toc_page_numbers();
+    /// ```
+    pub fn update_toc_page_numbers(&mut self) -> Result<usize> {
+        if !has_page_refs(&self.document) {
+            return Ok(0);
+        }
+        let mut input = self.build_layout_input_raw();
+        let layout = zavora_docx_layout::layout_document(&input)?;
+        let set = set_page_refs(&mut input.document, &layout);
+        self.document = input.document;
+        Ok(set)
     }
 
     /// Detect heading level from a paragraph's style ID.
@@ -3623,7 +4057,19 @@ impl Document {
     }
 
     /// Build a LayoutInput from the document's current state.
+    /// The layout input, with every `PAGEREF` result set to the page the first layout pass
+    /// puts its bookmark on, so a table of contents shows the pages the output has.
     fn build_layout_input(&self) -> zavora_docx_layout::LayoutInput {
+        let mut input = self.build_layout_input_raw();
+        if has_page_refs(&input.document)
+            && let Ok(layout) = zavora_docx_layout::layout_document(&input)
+        {
+            set_page_refs(&mut input.document, &layout);
+        }
+        input
+    }
+
+    fn build_layout_input_raw(&self) -> zavora_docx_layout::LayoutInput {
         use std::collections::HashMap;
         use zavora_docx_layout::{ImageData, LayoutInput};
         use zavora_docx_opc::relationship::rel_types;
@@ -3714,8 +4160,9 @@ impl Document {
             images,
             core_properties: self.core_properties.clone(),
             hyperlink_urls,
-            footnotes,
-            endnotes,
+            // The parts are written only on save; the model holds notes added since.
+            footnotes: self.footnotes.clone().or(footnotes),
+            endnotes: self.endnotes.clone().or(endnotes),
             theme,
             fonts,
         }
@@ -4323,6 +4770,202 @@ fn deobfuscate_odttf(data: &[u8], file_name: &str) -> Option<Vec<u8>> {
     Some(result)
 }
 
+/// A part's XML with `added` inserted before the root's end tag: `base` when the document came
+/// with the part, otherwise a new part whose root `root` declares `namespaces`. A base root that
+/// lacks one of `namespaces` gains it, since `added` uses those prefixes.
+fn splice_part(
+    base: Option<&[u8]>,
+    root: &str,
+    namespaces: &[(&str, &str)],
+    added: &str,
+) -> Vec<u8> {
+    let declare = |start_tag: &str| {
+        namespaces
+            .iter()
+            .filter(|(key, _)| !start_tag.contains(&format!("{key}=")))
+            .map(|(key, uri)| format!(r#" {key}="{uri}""#))
+            .collect::<String>()
+    };
+    let end_tag = format!("</{root}>");
+    if let Some(base) = base.map(String::from_utf8_lossy)
+        && let Some(open) = base.find(&format!("<{root}"))
+        && let Some(open_end) = base[open..].find('>').map(|at| open + at)
+        && let Some(close) = base.rfind(&end_tag)
+        && !base[..open_end].ends_with('/')
+    {
+        let extra = declare(&base[open..open_end]);
+        return format!(
+            "{}{extra}{}{added}{}",
+            &base[..open_end],
+            &base[open_end..close],
+            &base[close..]
+        )
+        .into_bytes();
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><{root}{}>{added}{end_tag}"#,
+        declare("")
+    )
+    .into_bytes()
+}
+
+/// A minimal .xlsx package whose only sheet, `Sheet1`, is `sheet_xml`.
+fn chart_workbook(sheet_xml: &[u8]) -> Option<Vec<u8>> {
+    use std::collections::HashMap;
+    use zavora_docx_opc::relationship::rel_types;
+    use zavora_docx_opc::{ContentTypes, Relationships};
+
+    let mut package = OpcPackage {
+        content_types: ContentTypes {
+            defaults: HashMap::from([
+                (
+                    "rels".to_string(),
+                    "application/vnd.openxmlformats-package.relationships+xml".to_string(),
+                ),
+                ("xml".to_string(), "application/xml".to_string()),
+            ]),
+            overrides: HashMap::new(),
+        },
+        package_rels: Relationships::new(),
+        part_rels: HashMap::new(),
+        parts: HashMap::new(),
+    };
+    package
+        .package_rels
+        .add(rel_types::DOCUMENT, "xl/workbook.xml");
+    package.set_part(
+        "/xl/workbook.xml",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#,
+            r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    package
+        .get_or_create_part_rels("/xl/workbook.xml")
+        .add_with_id(
+            "rId1",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+            "worksheets/sheet1.xml",
+        );
+    package.set_part("/xl/worksheets/sheet1.xml", sheet_xml.to_vec());
+    package.content_types.add_override(
+        "/xl/workbook.xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+    );
+    package.content_types.add_override(
+        "/xl/worksheets/sheet1.xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+    );
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    package.write_to(&mut bytes).ok()?;
+    Some(bytes.into_inner())
+}
+
+/// A footnote or endnote paragraph: the note's own number (`mark`, superscript, which Word
+/// fills in) followed by a space and `text`.
+fn note_paragraph(mark: &[u8], text: &str) -> CT_P {
+    let mut para = CT_P::new();
+    para.runs.push(CT_R {
+        properties: Some(CT_RPr {
+            vert_align: Some("superscript".to_string()),
+            ..Default::default()
+        }),
+        content: vec![RunContent::Raw(mark.to_vec())],
+        extra_xml: Vec::new(),
+    });
+    para.add_run(&format!(" {text}"));
+    para
+}
+
+/// Whether any body paragraph holds a `PAGEREF` field instruction.
+fn has_page_refs(document: &CT_Document) -> bool {
+    document.body.paragraphs().any(|p| {
+        p.runs
+            .iter()
+            .flat_map(|r| &r.content)
+            .any(|c| matches!(c, RunContent::Raw(raw) if raw.windows(7).any(|w| w == b"PAGEREF")))
+    })
+}
+
+/// Set each `PAGEREF` result in the body's top-level paragraphs to the page `layout` puts the
+/// referenced bookmark's paragraph on. Returns how many results were set.
+fn set_page_refs(document: &mut CT_Document, layout: &zavora_docx_layout::LayoutResult) -> usize {
+    use std::collections::HashMap;
+    use zavora_docx_layout::PositionedElement;
+
+    let (Ok(bookmark), Ok(pageref)) = (
+        regex::Regex::new(r#"<w:bookmarkStart\b[^>]*\bw:name="([^"]+)""#),
+        regex::Regex::new(r"PAGEREF\s+(\S+)"),
+    ) else {
+        return 0;
+    };
+    // The layout numbers top-level body paragraphs in order (`source_para`).
+    let mut paragraph_of = HashMap::new();
+    for (ordinal, p) in document.body.paragraphs().enumerate() {
+        for (_, raw) in &p.extra_xml {
+            for name in bookmark.captures_iter(&String::from_utf8_lossy(raw)) {
+                paragraph_of.entry(name[1].to_string()).or_insert(ordinal);
+            }
+        }
+    }
+    let mut page_of = HashMap::new();
+    for page in &layout.pages {
+        for element in &page.elements {
+            if let PositionedElement::Text(run) = element
+                && let Some(ordinal) = run.source_para
+            {
+                page_of.entry(ordinal).or_insert(page.page_number);
+            }
+        }
+    }
+
+    let mut set = 0;
+    for p in document.body.paragraphs_mut() {
+        // The page for the PAGEREF being read, and whether its result has begun.
+        let mut pending: Option<usize> = None;
+        let mut in_result = false;
+        for content in p.runs.iter_mut().flat_map(|r| r.content.iter_mut()) {
+            match content {
+                RunContent::Raw(raw) => {
+                    let raw = String::from_utf8_lossy(raw);
+                    if let Some(target) = pageref.captures(&raw) {
+                        pending = paragraph_of
+                            .get(&target[1])
+                            .and_then(|ordinal| page_of.get(ordinal))
+                            .copied();
+                    } else if raw.contains(r#"w:fldCharType="separate""#) {
+                        in_result = pending.is_some();
+                    } else if raw.contains(r#"w:fldCharType="end""#) {
+                        pending = None;
+                        in_result = false;
+                    }
+                }
+                RunContent::Text(text) if in_result => {
+                    if let Some(page) = pending.take() {
+                        text.text = page.to_string();
+                        set += 1;
+                    } else {
+                        // A result split over several runs keeps only the first.
+                        text.text.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    set
+}
+
+/// A six-digit hex colour, upper-cased, from `value` with or without a leading `#`.
+fn hex_color(value: &str) -> Option<String> {
+    let hex = value.trim().trim_start_matches('#');
+    (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_ascii_uppercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4733,22 +5376,13 @@ mod tests {
         let paras = doc.paragraphs();
         assert_eq!(paras[0].text(), "Contents");
 
-        // Entries are emitted as a real Word TOC field stored as raw XML on the
-        // first entry paragraph; verify the field instruction + PAGEREF are present.
-        let entry_xml: String = doc.document.body.content[1..4]
-            .iter()
-            .filter_map(|c| match c {
-                BodyContent::Paragraph(p) => Some(
-                    p.extra_xml
-                        .iter()
-                        .map(|(_, x)| String::from_utf8_lossy(x).into_owned())
-                        .collect::<String>(),
-                ),
-                _ => None,
-            })
-            .collect();
-        assert!(entry_xml.contains("TOC \\o"));
-        assert!(entry_xml.contains("PAGEREF"));
+        // Entries are runs: heading text, a tab, and the PAGEREF result (the page number),
+        // inside a Word TOC field.
+        assert_eq!(paras[1].text(), "Chapter 1\t1");
+        assert_eq!(paras[2].text(), "Section 1.1\t1");
+        let entry_xml = String::from_utf8(doc.document.to_xml().unwrap()).unwrap();
+        assert!(entry_xml.contains("TOC \\o \"1-2\""));
+        assert_eq!(entry_xml.matches("PAGEREF").count(), 3);
 
         // Round-trip: save and re-open preserves content count.
         let bytes = doc.to_bytes().expect("should serialize");

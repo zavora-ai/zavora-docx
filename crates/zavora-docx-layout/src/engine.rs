@@ -57,23 +57,33 @@ impl Engine {
             .cloned()
             .unwrap_or_else(CT_SectPr::default_letter);
 
+        // A section's properties sit on its last paragraph (the body's own for the last
+        // section), so each block takes its width from the first `sectPr` at or after it.
+        let body = &input.document.body.content;
+        let mut owning_sect_pr: Vec<&CT_SectPr> = Vec::with_capacity(body.len());
+        let mut owner = &final_sect_pr;
+        for content in body.iter().rev() {
+            if let BodyContent::Paragraph(para) = content
+                && let Some(sect_pr) = para.properties.as_ref().and_then(|p| p.sect_pr.as_ref())
+            {
+                owner = sect_pr;
+            }
+            owning_sect_pr.push(owner);
+        }
+        owning_sect_pr.reverse();
+
         // Build sections: each section has blocks + geometry + header/footer
         let mut sections: Vec<paginator::Section> = Vec::new();
         let mut current_blocks: Vec<LayoutBlock> = Vec::new();
-        let mut current_sect_pr: Option<CT_SectPr> = None; // Will be set from paragraph sect_pr
         // Ordinal among top-level body paragraphs (matches the edit tools' index).
         let mut para_ordinal: usize = 0;
 
-        for content in &input.document.body.content {
+        for (content, sect_pr_for_layout) in body.iter().zip(owning_sect_pr) {
             match content {
                 BodyContent::Paragraph(para) => {
                     // Check if this paragraph ends a section (has sect_pr)
                     let para_sect_pr = para.properties.as_ref().and_then(|p| p.sect_pr.clone());
 
-                    let sect_pr_for_layout = para_sect_pr
-                        .as_ref()
-                        .or(current_sect_pr.as_ref())
-                        .unwrap_or(&final_sect_pr);
                     let geometry = sect_pr_to_geometry(sect_pr_for_layout);
 
                     let mut para_block = layout_paragraph(
@@ -114,11 +124,9 @@ impl Engine {
                             header_footer,
                             title_pg,
                         });
-                        current_sect_pr = Some(sect_pr);
                     }
                 }
                 BodyContent::Table(tbl) => {
-                    let sect_pr_for_layout = current_sect_pr.as_ref().unwrap_or(&final_sect_pr);
                     let geometry = sect_pr_to_geometry(sect_pr_for_layout);
 
                     let table_block = table::layout_table(
@@ -501,11 +509,14 @@ fn render_page_footnotes(
                 let indent = 12.0; // Indent after marker
                 for line in &pb.lines {
                     let line_baseline = cursor_y + line.ascent;
+                    let mut x = geometry.margin_left + indent + line.indent_left;
                     for item in &line.items {
+                        let item_x = x;
+                        x += item.width();
                         if let LineItem::Text(seg) | LineItem::Marker(seg) = item {
                             page.elements.push(PositionedElement::Text(GlyphRun {
                                 origin: Point {
-                                    x: geometry.margin_left + indent,
+                                    x: item_x,
                                     y: line_baseline - seg.baseline_offset,
                                 },
                                 font_id: seg.font_id,
@@ -739,6 +750,8 @@ pub fn layout_paragraph(
                 // Where the page ended last time. This engine works out its own pagination, so the
                 // previous answer is not an input to it.
                 RunContent::LastRenderedPageBreak => {}
+                // Field characters, comment marks, symbols: not drawn.
+                RunContent::Raw(_) => {}
                 RunContent::Text(ct_text) => {
                     let text = if effective_rpr.caps == Some(true) {
                         ct_text.text.to_uppercase()
@@ -1211,6 +1224,53 @@ mod tests {
             theme: None,
             fonts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn paragraphs_wrap_to_the_width_of_the_section_they_belong_to() {
+        use zavora_docx_oxml::units::Twips;
+
+        // A landscape first section, ended by its last paragraph, then a portrait one.
+        let mut input = make_input_with_text(&"wide landscape words ".repeat(40));
+        let landscape = CT_SectPr {
+            page_width: Some(Twips(15840)),
+            page_height: Some(Twips(12240)),
+            ..CT_SectPr::default_letter()
+        };
+        let mut section_end = CT_P::new();
+        section_end.add_run("End of the landscape section.");
+        section_end.properties = Some(CT_PPr {
+            sect_pr: Some(landscape),
+            ..Default::default()
+        });
+        input.document.body.add_paragraph(section_end);
+        let mut portrait = CT_P::new();
+        portrait.add_run(&"narrow portrait words ".repeat(40));
+        input.document.body.add_paragraph(portrait);
+        input.document.body.sect_pr = Some(CT_SectPr::default_letter());
+
+        let Ok(result) = Engine::new().layout(&input) else {
+            return;
+        };
+        let right_edge = |page: &PageFrame| {
+            page.elements
+                .iter()
+                .filter_map(|element| match element {
+                    PositionedElement::Text(run) => {
+                        Some(run.origin.x + run.advances.iter().sum::<f64>())
+                    }
+                    _ => None,
+                })
+                .fold(0.0, f64::max)
+        };
+        // 9 in of text on the 11 in page, 6.5 in on the 8.5 in page.
+        assert!(
+            right_edge(&result.pages[0]) > 600.0,
+            "landscape text wraps at 720 pt"
+        );
+        let last = result.pages.last().unwrap();
+        assert!((last.width - 612.0).abs() < 0.01);
+        assert!(right_edge(last) <= 540.5, "portrait text wraps at 540 pt");
     }
 
     #[test]

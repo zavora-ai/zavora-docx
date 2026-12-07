@@ -23,6 +23,9 @@ pub struct CT_Footnotes {
     pub footnotes: Vec<CT_Footnote>,
     /// Mandatory separator/continuation items (id 0 and -1) preserved verbatim.
     pub separators: Vec<Vec<u8>>,
+    /// Namespace declarations from the root of an opened part, replayed on save so the
+    /// prefixes used by markup kept verbatim stay declared.
+    pub extra_namespaces: Vec<(String, String)>,
 }
 
 #[allow(non_snake_case)]
@@ -31,6 +34,7 @@ impl CT_Footnotes {
         CT_Footnotes {
             footnotes: Vec::new(),
             separators: Vec::new(),
+            extra_namespaces: Vec::new(),
         }
     }
 
@@ -46,6 +50,7 @@ impl CT_Footnotes {
 
         let mut footnotes = Vec::new();
         let mut separators: Vec<Vec<u8>> = Vec::new();
+        let mut extra_namespaces = Vec::new();
         let mut buf = Vec::new();
 
         loop {
@@ -75,7 +80,8 @@ impl CT_Footnotes {
                     } else if matches_local_name(name.as_ref(), b"footnotes")
                         || matches_local_name(name.as_ref(), b"endnotes")
                     {
-                        // Continue into the root element
+                        extra_namespaces =
+                            crate::raw_xml::root_namespaces(e, &[b"xmlns:w", b"xmlns:r"]);
                     } else {
                         reader.read_to_end_into(name, &mut Vec::new())?;
                     }
@@ -90,6 +96,7 @@ impl CT_Footnotes {
         Ok(CT_Footnotes {
             footnotes,
             separators,
+            extra_namespaces,
         })
     }
 
@@ -118,6 +125,9 @@ impl CT_Footnotes {
             "xmlns:r",
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
         ));
+        for (key, value) in &self.extra_namespaces {
+            start.push_attribute((key.as_str(), value.as_str()));
+        }
         writer.write_event(Event::Start(start))?;
 
         // Separator/continuation items must come first.
@@ -247,6 +257,7 @@ mod tests {
                 },
             ],
             separators: vec![],
+            extra_namespaces: vec![],
         };
         assert!(footnotes.get_by_id(1).is_some());
         assert!(footnotes.get_by_id(2).is_some());
@@ -273,6 +284,7 @@ mod tests {
                 },
             ],
             separators: vec![],
+            extra_namespaces: vec![],
         };
 
         let xml = footnotes.to_xml_footnotes().unwrap();

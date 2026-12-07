@@ -283,7 +283,11 @@ impl FontManager {
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
 
-        let output = rustybuzz::shape(&face, &[], buffer);
+        // Word sets no ligatures by default, and line breaking slices glyphs one per
+        // character, so a ligature would shift every glyph after it in the line.
+        let features = [b"liga", b"clig"]
+            .map(|tag| rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(tag), 0, ..));
+        let output = rustybuzz::shape(&face, &features, buffer);
         let infos = output.glyph_infos();
         let positions = output.glyph_positions();
 
@@ -410,6 +414,24 @@ mod tests {
             assert!(!shaped.glyph_ids.is_empty());
             assert_eq!(shaped.glyph_ids.len(), shaped.advances.len());
             assert!(shaped.width > 0.0);
+        }
+    }
+
+    #[test]
+    fn latin_text_shapes_one_glyph_per_character_without_ligatures() {
+        let mut fm = FontManager::new();
+        let text = "Subsection continuation: office staff fit";
+        for family in ["Calibri", "Cambria", "Arial", "Times New Roman"] {
+            for (bold, italic) in [(false, false), (true, false), (false, true)] {
+                if let Ok(id) = fm.resolve_font(Some(family), bold, italic) {
+                    let shaped = fm.shape_text(id, text, 12.0).unwrap();
+                    assert_eq!(
+                        shaped.glyph_ids.len(),
+                        text.chars().count(),
+                        "{family} bold={bold} italic={italic}"
+                    );
+                }
+            }
         }
     }
 

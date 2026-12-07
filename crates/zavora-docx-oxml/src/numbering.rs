@@ -360,6 +360,9 @@ pub struct CT_Numbering {
     pub nums: Vec<CT_Num>,
     /// Unknown root children preserved for round-trip (numPicBullet, …).
     pub extra_xml: Vec<Vec<u8>>,
+    /// Namespace declarations from the root of an opened part, replayed on save so the
+    /// prefixes used by markup kept verbatim stay declared.
+    pub extra_namespaces: Vec<(String, String)>,
 }
 
 #[allow(non_snake_case)]
@@ -369,6 +372,7 @@ impl CT_Numbering {
             abstract_nums: Vec::new(),
             nums: Vec::new(),
             extra_xml: Vec::new(),
+            extra_namespaces: Vec::new(),
         }
     }
 
@@ -380,6 +384,7 @@ impl CT_Numbering {
         let mut abstract_nums = Vec::new();
         let mut nums = Vec::new();
         let mut extra_xml: Vec<Vec<u8>> = Vec::new();
+        let mut extra_namespaces = Vec::new();
         let mut buf = Vec::new();
 
         loop {
@@ -405,7 +410,8 @@ impl CT_Numbering {
                         }
                         nums.push(CT_Num::from_xml(&mut reader, id)?);
                     } else if matches_local_name(name.as_ref(), b"numbering") {
-                        // root element, continue
+                        extra_namespaces =
+                            crate::raw_xml::root_namespaces(e, &[b"xmlns:w", b"xmlns:r"]);
                     } else {
                         extra_xml.push(crate::raw_xml::capture_element(&mut reader, e)?);
                     }
@@ -427,6 +433,7 @@ impl CT_Numbering {
             abstract_nums,
             nums,
             extra_xml,
+            extra_namespaces,
         })
     }
 
@@ -446,9 +453,14 @@ impl CT_Numbering {
             "xmlns:r",
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
         ));
+        for (key, value) in &self.extra_namespaces {
+            start.push_attribute((key.as_str(), value.as_str()));
+        }
         writer.write_event(Event::Start(start))?;
 
-        for raw in &self.extra_xml {
+        // Picture bullets lead the part; numIdMacAtCleanup closes it, after the w:num list.
+        let is_cleanup = |raw: &&Vec<u8>| raw.starts_with(b"<w:numIdMacAtCleanup");
+        for raw in self.extra_xml.iter().filter(|raw| !is_cleanup(raw)) {
             writer.get_mut().write_all(raw)?;
         }
 
@@ -458,6 +470,9 @@ impl CT_Numbering {
 
         for num in &self.nums {
             num.to_xml(&mut writer)?;
+        }
+        for raw in self.extra_xml.iter().filter(is_cleanup) {
+            writer.get_mut().write_all(raw)?;
         }
 
         writer.write_event(Event::End(BytesEnd::new("w:numbering")))?;
