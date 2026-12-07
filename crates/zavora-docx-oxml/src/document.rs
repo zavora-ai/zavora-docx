@@ -543,17 +543,13 @@ impl CT_Body {
         self.content.len()
     }
 
-    /// Insert a paragraph at the given index.
-    ///
-    /// Panics if `index > content_count()`.
+    /// Insert a paragraph at the given index; an index past the end appends.
     pub fn insert_paragraph(&mut self, index: usize, p: CT_P) {
         let index = index.min(self.content.len());
         self.content.insert(index, BodyContent::Paragraph(p));
     }
 
-    /// Insert a table at the given index.
-    ///
-    /// Panics if `index > content_count()`.
+    /// Insert a table at the given index; an index past the end appends.
     pub fn insert_table(&mut self, index: usize, tbl: CT_Tbl) {
         let index = index.min(self.content.len());
         self.content.insert(index, BodyContent::Table(tbl));

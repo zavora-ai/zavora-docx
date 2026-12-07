@@ -214,7 +214,10 @@ fn emit_paragraph(
     if style.is_empty() {
         out.push_str(&format!("<{tag}{data_p}>"));
     } else {
-        out.push_str(&format!("<{tag}{data_p} style=\"{style}\">"));
+        out.push_str(&format!(
+            "<{tag}{data_p} style=\"{}\">",
+            escape_html_attr(&style)
+        ));
     }
 
     emit_paragraph_content(out, para, styles, images, hyperlink_urls, options);
@@ -288,7 +291,7 @@ fn emit_paragraph_content(
         // Open/close link tags as needed
         match (current_link, in_link) {
             (None, Some(url)) => {
-                out.push_str(&format!("<a href=\"{}\">", escape_html_attr(url)));
+                open_link(out, url);
                 current_link = Some(url);
             }
             (Some(_), None) => {
@@ -297,7 +300,7 @@ fn emit_paragraph_content(
             }
             (Some(old), Some(new)) if old != new => {
                 out.push_str("</a>");
-                out.push_str(&format!("<a href=\"{}\">", escape_html_attr(new)));
+                open_link(out, new);
                 current_link = Some(new);
             }
             _ => {}
@@ -325,7 +328,7 @@ fn emit_run(
     // Open semantic tags
     let has_style = !style.is_empty();
     if has_style {
-        out.push_str(&format!("<span style=\"{style}\">"));
+        out.push_str(&format!("<span style=\"{}\">", escape_html_attr(&style)));
     }
     if tags.bold {
         out.push_str("<strong>");
@@ -466,7 +469,10 @@ fn emit_table(
     if table_style.is_empty() {
         out.push_str("<table>\n");
     } else {
-        out.push_str(&format!("<table style=\"{table_style}\">\n"));
+        out.push_str(&format!(
+            "<table style=\"{}\">\n",
+            escape_html_attr(&table_style)
+        ));
     }
 
     for row in &tbl.rows {
@@ -510,9 +516,8 @@ fn emit_table(
 
                 // Cell shading
                 if let Some(shd) = &props.shading
-                    && let Some(fill) = &shd.fill
-                    && fill != "auto"
-                    && fill != "FFFFFF"
+                    && let Some(fill) = shd.fill.as_deref().and_then(crate::css::hex_color)
+                    && !fill.eq_ignore_ascii_case("FFFFFF")
                 {
                     td_style.push_str(&format!("background-color:#{fill};"));
                 }
@@ -531,7 +536,10 @@ fn emit_table(
             if td_style.is_empty() {
                 out.push_str(&format!("<td{td_attrs}>"));
             } else {
-                out.push_str(&format!("<td{td_attrs} style=\"{td_style}\">"));
+                out.push_str(&format!(
+                    "<td{td_attrs} style=\"{}\">",
+                    escape_html_attr(&td_style)
+                ));
             }
 
             for content in &cell.content {
@@ -588,6 +596,38 @@ fn count_vmerge_span(
     }
 
     span
+}
+
+/// Open an `<a>` for `url`, leaving out the `href` when its scheme could run
+/// script in a browser (`javascript:`, `vbscript:`, `data:` and the like).
+fn open_link(out: &mut String, url: &str) {
+    if is_safe_href(url) {
+        out.push_str(&format!("<a href=\"{}\">", escape_html_attr(url)));
+    } else {
+        out.push_str("<a>");
+    }
+}
+
+/// Whether `url` is relative, an anchor, or uses a scheme that only navigates.
+///
+/// Browsers ignore ASCII whitespace and control characters inside a scheme, so
+/// `java\tscript:` is still `javascript:`; those characters are dropped first.
+fn is_safe_href(url: &str) -> bool {
+    let compact: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
+        .collect();
+    let Some((scheme, _)) = compact.split_once(':') else {
+        return true;
+    };
+    // A ':' after a path, query or fragment character is not a scheme separator.
+    if scheme.contains(['/', '?', '#']) {
+        return true;
+    }
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "mailto" | "tel" | "ftp" | "ftps" | "file" | "news"
+    )
 }
 
 /// Escape HTML special characters.

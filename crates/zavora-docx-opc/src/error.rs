@@ -3,6 +3,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum OpcError {
     #[error("ZIP error: {0}")]
     Zip(#[from] zip::result::ZipError),
@@ -27,6 +28,10 @@ pub enum OpcError {
 
     #[error("UTF-8 error: {0}")]
     Utf8(#[from] std::str::Utf8Error),
+
+    /// The package passed a [`ReadLimits`](crate::ReadLimits) bound while it was read.
+    #[error("package too large: {0}. Raise the bound with ReadLimits if the file is trusted")]
+    LimitExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, OpcError>;

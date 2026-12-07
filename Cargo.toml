@@ -14,7 +14,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94.1"
@@ -26,15 +26,17 @@ categories = ["parser-implementations", "text-processing"]
 
 [workspace.dependencies]
 # Internal crates
-zavora-docx-opc = { path = "crates/zavora-docx-opc", version = "0.1.4" }
-zavora-docx-oxml = { path = "crates/zavora-docx-oxml", version = "0.1.4" }
-zavora-docx = { path = "crates/zavora-docx", version = "0.1.4" }
-zavora-docx-layout = { path = "crates/zavora-docx-layout", version = "0.1.4" }
-zavora-docx-pdf = { path = "crates/zavora-docx-pdf", version = "0.1.4" }
-zavora-docx-html = { path = "crates/zavora-docx-html", version = "0.1.4" }
+zavora-docx-opc = { path = "crates/zavora-docx-opc", version = "0.2.0" }
+zavora-docx-oxml = { path = "crates/zavora-docx-oxml", version = "0.2.0" }
+zavora-docx = { path = "crates/zavora-docx", version = "0.2.0" }
+zavora-docx-layout = { path = "crates/zavora-docx-layout", version = "0.2.0" }
+zavora-docx-pdf = { path = "crates/zavora-docx-pdf", version = "0.2.0" }
+zavora-docx-html = { path = "crates/zavora-docx-html", version = "0.2.0" }
 
 # External dependencies
-zip = "9.1"
+# A .docx package uses only the Stored and Deflate methods, so the other codecs
+# and AES stay out of the build and no hostile file can reach their decoders.
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 quick-xml = "0.41"
 thiserror = "2"
 fontdb = "0.23"
